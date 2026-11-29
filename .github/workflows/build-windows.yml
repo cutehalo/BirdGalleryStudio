@@ -1,0 +1,93 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (win64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract source bundle if repository was bootstrapped via zip
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "pyproject.toml")) {
+            $zip = Get-ChildItem -Filter "BirdGalleryStudio-*-source.zip" | Select-Object -First 1
+            if ($zip) {
+              Write-Host "Extracting $($zip.Name) ..."
+              Expand-Archive -Path $zip.FullName -DestinationPath "_extracted_src" -Force
+              $top = Get-ChildItem "_extracted_src" -Directory | Select-Object -First 1
+              Copy-Item -Path "$($top.FullName)\*" -Destination "." -Recurse -Force
+              Remove-Item -Path "_extracted_src" -Recurse -Force
+            }
+          }
+          Get-ChildItem | Select-Object Name, Length
+
+      - name: Install uv and Python 3.12
+        shell: pwsh
+        run: |
+          irm https://astral.sh/uv/install.ps1 | iex
+          $uvDir = "$env:USERPROFILE\.local\bin"
+          "$uvDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$uvDir;$env:PATH"
+          uv python install 3.12
+          uv sync --extra dev
+
+      - name: Run unit and GUI tests on Windows
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          uv run pytest -v
+
+      - name: Build BirdGalleryStudio.exe via PyInstaller
+        shell: pwsh
+        run: |
+          uv run python scripts/build_exe.py
+
+      - name: Run smoke test on packaged BirdGalleryStudio.exe
+        shell: pwsh
+        env:
+          QTWEBENGINE_CHROMIUM_FLAGS: "--no-sandbox --disable-gpu"
+        run: |
+          Start-Process -FilePath ".\dist\BirdGalleryStudio.exe" -ArgumentList "--db","build\smoke_win.db","--thumbs","build\smoke_thumbs","--smoke-test-out","build\smoke_win.txt" -PassThru -Wait
+          $txt = Get-Content "build\smoke_win.txt" -Raw
+          Write-Host $txt
+          if ($txt -notmatch "SMOKE_OK") { exit 1 }
+          Remove-Item -Path "build\smoke_win.db","build\smoke_thumbs","build\smoke_win.txt" -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Package portable Windows release zip
+        shell: pwsh
+        run: |
+          uv run python scripts/package_release.py
+          Get-ChildItem releases | Select-Object Name, Length
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BirdGalleryStudio-v1.0.0-win64
+          path: |
+            releases/BirdGalleryStudio-v1.0.0-win64.zip
+            releases/BirdGalleryStudio-v1.0.0-win64.zip.sha256
+
+      - name: Attach Windows archive to GitHub Release v1.0.0
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $asset = "releases/BirdGalleryStudio-v1.0.0-win64.zip"
+          gh release view v1.0.0
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload v1.0.0 $asset --clobber
+          } else {
+            gh release create v1.0.0 $asset --title "BirdGalleryStudio v1.0.0" --notes "BirdGalleryStudio v1.0.0"
+          }
