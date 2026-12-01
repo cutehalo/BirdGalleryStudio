@@ -19,6 +19,9 @@ jobs:
           - runner: macos-latest
             arch_label: arm64
             asset_suffix: macos-arm64
+          - runner: macos-15-intel
+            arch_label: intel-x64
+            asset_suffix: macos-intel-x64
 
     steps:
       - name: Checkout repository
@@ -28,7 +31,7 @@ jobs:
         shell: bash
         run: |
           if [ ! -f "pyproject.toml" ]; then
-            ZIP_FILE=$(ls -1 BirdGalleryStudio-*-source.zip 2>/dev/null | head -n 1 || true)
+            ZIP_FILE=$(ls -1r BirdGalleryStudio-*-source.zip 2>/dev/null | head -n 1 || true)
             if [ -n "$ZIP_FILE" ]; then
               echo "Extracting $ZIP_FILE ..."
               unzip -q "$ZIP_FILE" -d _extracted_src
@@ -80,8 +83,8 @@ jobs:
           cp README.md stage_mac/README.md
           ln -s /Applications stage_mac/Applications
 
-          ZIP_NAME="BirdGalleryStudio-v1.0.0-${{ matrix.asset_suffix }}.zip"
-          DMG_NAME="BirdGalleryStudio-v1.0.0-${{ matrix.asset_suffix }}.dmg"
+          ZIP_NAME="BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.zip"
+          DMG_NAME="BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.dmg"
 
           # Use macOS native ditto so Qt6 framework symlinks & signatures stay intact
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/BirdGalleryStudio.app "releases/${ZIP_NAME}"
@@ -94,26 +97,33 @@ jobs:
       - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BirdGalleryStudio-v1.0.0-${{ matrix.asset_suffix }}
+          name: BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}
           path: |
-            releases/BirdGalleryStudio-v1.0.0-${{ matrix.asset_suffix }}.zip
-            releases/BirdGalleryStudio-v1.0.0-${{ matrix.asset_suffix }}.dmg
+            releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.zip
+            releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.dmg
             releases/*.sha256
 
-      - name: Attach macOS archives to GitHub Release v1.0.0
+      - name: Attach macOS archives to GitHub Release v1.1
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ASSETS=(
-            "releases/BirdGalleryStudio-v1.0.0-${{ matrix.asset_suffix }}.zip"
-            "releases/BirdGalleryStudio-v1.0.0-${{ matrix.asset_suffix }}.dmg"
+            "releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.zip"
+            "releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.dmg"
           )
-          if gh release view v1.0.0 >/dev/null 2>&1; then
-            gh release upload v1.0.0 "${ASSETS[@]}" --clobber
+          if gh release view v1.1 >/dev/null 2>&1; then
+            gh release upload v1.1 "${ASSETS[@]}" --clobber
           else
-            gh release create v1.0.0 "${ASSETS[@]}" \
-              --title "鸟羽集 · Bird Gallery Studio v1.0.0" \
-              --notes "鸟羽集 · Bird Gallery Studio v1.0.0（含 macOS 与 Windows 免安装发布包）" \
-            || gh release upload v1.0.0 "${ASSETS[@]}" --clobber
+            if [ -f "RELEASE_NOTES_v1.1.md" ]; then
+              gh release create v1.1 "${ASSETS[@]}" \
+                --title "鸟羽集 · Bird Gallery Studio v1.1" \
+                --notes-file RELEASE_NOTES_v1.1.md \
+                || gh release upload v1.1 "${ASSETS[@]}" --clobber
+            else
+              gh release create v1.1 "${ASSETS[@]}" \
+                --title "鸟羽集 · Bird Gallery Studio v1.1" \
+                --notes "鸟羽集 · Bird Gallery Studio v1.1（含 macOS 与 Windows 免安装发布包）" \
+                || gh release upload v1.1 "${ASSETS[@]}" --clobber
+            fi
           fi

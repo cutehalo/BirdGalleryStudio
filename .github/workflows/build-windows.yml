@@ -21,7 +21,7 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path "pyproject.toml")) {
-            $zip = Get-ChildItem -Filter "BirdGalleryStudio-*-source.zip" | Select-Object -First 1
+            $zip = Get-ChildItem -Filter "BirdGalleryStudio-*-source.zip" | Sort-Object Name -Descending | Select-Object -First 1
             if ($zip) {
               Write-Host "Extracting $($zip.Name) ..."
               Expand-Archive -Path $zip.FullName -DestinationPath "_extracted_src" -Force
@@ -38,16 +38,20 @@ jobs:
           irm https://astral.sh/uv/install.ps1 | iex
           $uvDir = "$env:USERPROFILE\.local\bin"
           "$uvDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $env:PATH = "$uvDir;$env:PATH"
-          uv python install 3.12
-          uv sync --extra dev
+          & "$uvDir\uv.exe" python install 3.12
+          & "$uvDir\uv.exe" sync --extra dev
 
-      - name: Run unit and GUI tests on Windows
+      - name: Run unit & GUI tests on Windows
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          uv run pytest -v
+          $out = (& uv run pytest -v 2>&1 | Out-String)
+          Write-Host $out
+          if ($out -notmatch "passed" -or $out -cmatch "FAILED|ERROR") {
+            Write-Error "Pytest failed!"
+            exit 1
+          }
 
       - name: Build BirdGalleryStudio.exe via PyInstaller
         shell: pwsh
@@ -59,7 +63,7 @@ jobs:
         env:
           QTWEBENGINE_CHROMIUM_FLAGS: "--no-sandbox --disable-gpu"
         run: |
-          Start-Process -FilePath ".\dist\BirdGalleryStudio.exe" -ArgumentList "--db","build\smoke_win.db","--thumbs","build\smoke_thumbs","--smoke-test-out","build\smoke_win.txt" -PassThru -Wait
+          $p = Start-Process -FilePath ".\dist\BirdGalleryStudio.exe" -ArgumentList "--db","build\smoke_win.db","--thumbs","build\smoke_thumbs","--smoke-test-out","build\smoke_win.txt" -PassThru -Wait
           $txt = Get-Content "build\smoke_win.txt" -Raw
           Write-Host $txt
           if ($txt -notmatch "SMOKE_OK") { exit 1 }
@@ -74,20 +78,28 @@ jobs:
       - name: Upload Windows build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BirdGalleryStudio-v1.0.0-win64
+          name: BirdGalleryStudio-v1.1-win64
           path: |
-            releases/BirdGalleryStudio-v1.0.0-win64.zip
-            releases/BirdGalleryStudio-v1.0.0-win64.zip.sha256
+            releases/BirdGalleryStudio-v1.1-win64.zip
+            releases/BirdGalleryStudio-v1.1-win64.zip.sha256
 
-      - name: Attach Windows archive to GitHub Release v1.0.0
+      - name: Attach Windows archive to GitHub Release v1.1
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $asset = "releases/BirdGalleryStudio-v1.0.0-win64.zip"
-          gh release view v1.0.0
+          $asset = "releases/BirdGalleryStudio-v1.1-win64.zip"
+          gh release view v1.1 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload v1.0.0 $asset --clobber
+            gh release upload v1.1 $asset --clobber
           } else {
-            gh release create v1.0.0 $asset --title "BirdGalleryStudio v1.0.0" --notes "BirdGalleryStudio v1.0.0"
+            if (Test-Path "RELEASE_NOTES_v1.1.md") {
+              gh release create v1.1 $asset `
+                --title "鸟羽集 · Bird Gallery Studio v1.1" `
+                --notes-file RELEASE_NOTES_v1.1.md
+            } else {
+              gh release create v1.1 $asset `
+                --title "鸟羽集 · Bird Gallery Studio v1.1" `
+                --notes "鸟羽集 · Bird Gallery Studio v1.1（含 macOS 与 Windows 免安装发布包）"
+            }
           }
