@@ -1,0 +1,2214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>鸟羽集 · Bird Gallery Studio — 观鸟摄影本地图库与个人鸟类图鉴</title>
+  <meta name="description" content="鸟羽集（Bird Gallery Studio）是一款专为观鸟人与生态摄影师打造的本地桌面图库软件，支持原图级高清查看、1673种中国鸟类贴纸图鉴、中国观鸟记录中心与 eBird 清单联动，提供 Windows 与 macOS 免安装版本下载。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Noto+Sans+SC:wght@300;400;500;600&family=Noto+Serif+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --paper: #f6f4ee;
+      --paper-deep: #ede9de;
+      --paper-card: rgba(255, 255, 255, 0.78);
+      --paper-solid: #ffffff;
+      --ink: #1e2824;
+      --ink-soft: #4a5952;
+      --ink-muted: #7d8a83;
+      --line: rgba(45, 72, 62, 0.11);
+      --line-strong: rgba(45, 72, 62, 0.22);
+      --celadon: #39695c;
+      --celadon-light: #e5efe9;
+      --celadon-glow: rgba(57, 105, 92, 0.16);
+      --teal: #2b7578;
+      --seal: #b6553a;
+      --seal-soft: rgba(182, 85, 58, 0.1);
+      --radius-lg: 22px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+      --shadow-soft: 0 18px 50px -22px rgba(27, 46, 39, 0.14), 0 2px 10px -2px rgba(27, 46, 39, 0.05);
+      --shadow-hover: 0 28px 65px -24px rgba(27, 46, 39, 0.22), 0 6px 18px -4px rgba(27, 46, 39, 0.08);
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --font-serif: "Noto Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+      --font-latin: "Cormorant Garamond", Georgia, serif;
+      --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--paper);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      position: relative;
+      min-height: 100vh;
+      overflow-x: hidden;
+      background:
+        radial-gradient(1200px 680px at 14% -8%, rgba(169, 204, 190, 0.26), transparent 64%),
+        radial-gradient(960px 600px at 88% 6%, rgba(215, 206, 182, 0.34), transparent 60%),
+        radial-gradient(900px 700px at 50% 62%, rgba(188, 212, 203, 0.16), transparent 70%),
+        var(--paper);
+      line-height: 1.75;
+    }
+
+    /* Delicate Xuan-paper fine grain overlay */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0.032;
+      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    }
+
+    /* Ambient gliding birds & drifting feather motes canvas */
+    #ambient-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    main, header, footer {
+      position: relative;
+      z-index: 2;
+    }
+
+    .container {
+      width: min(1160px, calc(100% - 40px));
+      margin: 0 auto;
+    }
+
+    /* ==================== Sticky Glass Navigation ==================== */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(18px) saturate(140%);
+      -webkit-backdrop-filter: blur(18px) saturate(140%);
+      background: rgba(246, 244, 238, 0.74);
+      border-bottom: 1px solid transparent;
+      transition: border-color 0.4s var(--ease-out), background 0.4s var(--ease-out), box-shadow 0.4s var(--ease-out);
+    }
+
+    .site-header.scrolled {
+      background: rgba(246, 244, 238, 0.9);
+      border-bottom-color: var(--line);
+      box-shadow: 0 8px 30px -18px rgba(30, 40, 36, 0.16);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 68px;
+      gap: 20px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+      color: var(--ink);
+    }
+
+    .seal-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--seal);
+      color: #fdfbf7;
+      font-family: var(--font-serif);
+      font-size: 13px;
+      font-weight: 700;
+      line-height: 1.05;
+      letter-spacing: 1px;
+      display: grid;
+      place-items: center;
+      box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.32), 0 6px 16px -6px rgba(182, 85, 58, 0.55);
+      transition: transform 0.45s var(--ease-out);
+    }
+
+    .brand:hover .seal-mark {
+      transform: rotate(-4deg) scale(1.05);
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.15;
+    }
+
+    .brand-cn {
+      font-family: var(--font-serif);
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+    }
+
+    .brand-en {
+      font-family: var(--font-latin);
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      list-style: none;
+    }
+
+    .nav-links a {
+      text-decoration: none;
+      color: var(--ink-soft);
+      font-size: 14px;
+      position: relative;
+      padding: 4px 0;
+      transition: color 0.25s ease;
+    }
+
+    .nav-links a::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: 100%;
+      height: 1.5px;
+      background: var(--celadon);
+      transform: scaleX(0);
+      transform-origin: right;
+      transition: transform 0.35s var(--ease-out);
+    }
+
+    .nav-links a:hover {
+      color: var(--celadon);
+    }
+
+    .nav-links a:hover::after {
+      transform: scaleX(1);
+      transform-origin: left;
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: transform 0.35s var(--ease-out), box-shadow 0.35s var(--ease-out), background 0.25s ease, border-color 0.25s ease, color 0.25s ease;
+      white-space: nowrap;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #3c7062 0%, #2c5c53 100%);
+      color: #faf9f4;
+      padding: 11px 24px;
+      box-shadow: 0 12px 26px -10px rgba(44, 92, 83, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+
+    .btn-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 18px 34px -10px rgba(44, 92, 83, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    }
+
+    .btn-primary:active {
+      transform: translateY(0);
+    }
+
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.65);
+      color: var(--ink);
+      border-color: var(--line-strong);
+      padding: 11px 22px;
+      backdrop-filter: blur(8px);
+    }
+
+    .btn-ghost:hover {
+      background: #ffffff;
+      border-color: var(--celadon);
+      color: var(--celadon);
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-soft);
+    }
+
+    .btn-sm {
+      padding: 8px 16px;
+      font-size: 13px;
+    }
+
+    /* ==================== Hero Section ==================== */
+    .hero {
+      padding: 68px 0 42px;
+      position: relative;
+      text-align: center;
+    }
+
+    .hero-birds-stage {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      overflow: visible;
+    }
+
+    .hero-bird {
+      position: absolute;
+      filter: drop-shadow(0 20px 26px rgba(32, 54, 46, 0.14));
+      will-change: transform;
+      opacity: 0;
+      animation: birdEntrance 1.2s var(--ease-out) forwards;
+    }
+
+    .hero-bird.left {
+      width: clamp(118px, 14vw, 185px);
+      left: max(12px, calc(50% - 575px));
+      top: 38px;
+      animation-delay: 0.25s;
+    }
+
+    .hero-bird.right {
+      width: clamp(124px, 15vw, 195px);
+      right: max(12px, calc(50% - 585px));
+      top: 72px;
+      animation-delay: 0.45s;
+    }
+
+    .hero-bird img {
+      width: 100%;
+      height: auto;
+      display: block;
+      animation: gentleFloat 6.6s ease-in-out infinite;
+    }
+
+    .hero-bird.right img {
+      animation-duration: 7.4s;
+      animation-delay: -2.2s;
+    }
+
+    @keyframes birdEntrance {
+      from { opacity: 0; transform: translateY(24px) scale(0.92); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    @keyframes gentleFloat {
+      0%, 100% { transform: translateY(0px) rotate(0deg); }
+      50% { transform: translateY(-10px) rotate(1.3deg); }
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 16px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid var(--line);
+      color: var(--celadon);
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: 0.04em;
+      box-shadow: 0 4px 16px -8px rgba(45, 72, 62, 0.18);
+      opacity: 0;
+      animation: fadeUp 0.85s var(--ease-out) 0.05s forwards;
+    }
+
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--celadon);
+      box-shadow: 0 0 0 0 rgba(57, 105, 92, 0.45);
+      animation: softPulse 2.6s ease-out infinite;
+    }
+
+    @keyframes softPulse {
+      0% { box-shadow: 0 0 0 0 rgba(57, 105, 92, 0.45); }
+      70% { box-shadow: 0 0 0 8px rgba(57, 105, 92, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(57, 105, 92, 0); }
+    }
+
+    .hero-title {
+      font-family: var(--font-serif);
+      font-size: clamp(36px, 5.4vw, 60px);
+      font-weight: 600;
+      line-height: 1.2;
+      letter-spacing: 0.08em;
+      color: var(--ink);
+      margin: 22px auto 18px;
+      max-width: 780px;
+      opacity: 0;
+      animation: fadeUp 0.95s var(--ease-out) 0.16s forwards;
+    }
+
+    .hero-title em {
+      font-style: normal;
+      color: var(--celadon);
+      position: relative;
+      display: inline-block;
+    }
+
+    .hero-title em::after {
+      content: "";
+      position: absolute;
+      left: 2%;
+      right: 4%;
+      bottom: 4px;
+      height: 8px;
+      background: rgba(132, 182, 165, 0.28);
+      border-radius: 4px;
+      z-index: -1;
+    }
+
+    .hero-subtitle {
+      font-size: clamp(15px, 1.55vw, 17.5px);
+      color: var(--ink-soft);
+      max-width: 650px;
+      margin: 0 auto 30px;
+      font-weight: 400;
+      opacity: 0;
+      animation: fadeUp 0.95s var(--ease-out) 0.28s forwards;
+    }
+
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      opacity: 0;
+      animation: fadeUp 0.95s var(--ease-out) 0.4s forwards;
+    }
+
+    .hero-meta {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      letter-spacing: 0.02em;
+      opacity: 0;
+      animation: fadeUp 0.95s var(--ease-out) 0.5s forwards;
+    }
+
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(20px); filter: blur(4px); }
+      to { opacity: 1; transform: translateY(0); filter: blur(0); }
+    }
+
+    /* Botanical divider */
+    .twig-divider {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      margin: 18px auto 0;
+      color: var(--ink-muted);
+      opacity: 0.55;
+    }
+
+    .twig-divider span {
+      width: 72px;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, var(--line-strong), transparent);
+    }
+
+    /* ==================== Interactive Desktop App Stage ==================== */
+    .stage-wrap {
+      margin: 48px auto 26px;
+      opacity: 0;
+      animation: fadeUp 1.05s var(--ease-out) 0.55s forwards;
+    }
+
+    .stage-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      padding: 0 4px;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 4px;
+      gap: 4px;
+      backdrop-filter: blur(8px);
+    }
+
+    .segmented button {
+      border: none;
+      background: transparent;
+      color: var(--ink-soft);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 6px 16px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.25s ease, color 0.25s ease, box-shadow 0.25s ease;
+    }
+
+    .segmented button.active {
+      background: var(--celadon);
+      color: #fbfaf6;
+      box-shadow: 0 4px 12px -4px rgba(57, 105, 92, 0.55);
+    }
+
+    .theme-pills {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    .theme-dot {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.7);
+      color: var(--ink-soft);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.25s ease;
+    }
+
+    .theme-dot i {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+      border: 1px solid rgba(0, 0, 0, 0.14);
+    }
+
+    .theme-dot.active {
+      border-color: var(--celadon);
+      color: var(--celadon);
+      background: #ffffff;
+      box-shadow: 0 4px 12px -6px rgba(57, 105, 92, 0.45);
+    }
+
+    /* Interactive App Window Mockup with 4 Real Themes */
+    .app-window {
+      --aw-bg: #f4f7f5;
+      --aw-panel: #eaf0ec;
+      --aw-card: #ffffff;
+      --aw-border: rgba(44, 85, 72, 0.13);
+      --aw-text: #1c2824;
+      --aw-muted: #65766e;
+      --aw-accent: #356c5e;
+      --aw-accent-bg: rgba(53, 108, 94, 0.12);
+      border-radius: 20px;
+      background: var(--aw-bg);
+      border: 1px solid var(--aw-border);
+      box-shadow: 0 34px 80px -28px rgba(24, 42, 36, 0.24), 0 4px 14px -4px rgba(24, 42, 36, 0.08);
+      overflow: hidden;
+      transition: background 0.45s var(--ease-out), border-color 0.45s ease;
+      text-align: left;
+    }
+
+    .app-window[data-theme="xuanzhi"] {
+      --aw-bg: #f8f5ee;
+      --aw-panel: #f0ebe0;
+      --aw-card: #fffdf8;
+      --aw-border: rgba(110, 92, 65, 0.15);
+      --aw-text: #2a241d;
+      --aw-muted: #786d5f;
+      --aw-accent: #8f5838;
+      --aw-accent-bg: rgba(143, 88, 56, 0.12);
+    }
+
+    .app-window[data-theme="songyan"] {
+      --aw-bg: #1c2220;
+      --aw-panel: #161b19;
+      --aw-card: #242c29;
+      --aw-border: rgba(185, 212, 200, 0.12);
+      --aw-text: #e6eee9;
+      --aw-muted: #93a69d;
+      --aw-accent: #6db39c;
+      --aw-accent-bg: rgba(109, 179, 156, 0.16);
+    }
+
+    .app-window[data-theme="xuanmo"] {
+      --aw-bg: #15171a;
+      --aw-panel: #101215;
+      --aw-card: #1d2025;
+      --aw-border: rgba(210, 220, 232, 0.1);
+      --aw-text: #edf1f5;
+      --aw-muted: #8c96a3;
+      --aw-accent: #68a5c4;
+      --aw-accent-bg: rgba(104, 165, 196, 0.16);
+    }
+
+    .aw-topbar {
+      height: 44px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--aw-border);
+      background: var(--aw-panel);
+      transition: background 0.45s ease;
+    }
+
+    .aw-dots {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .aw-dots span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--aw-border);
+    }
+
+    .aw-dots span:nth-child(1) { background: #e07a6b; opacity: 0.78; }
+    .aw-dots span:nth-child(2) { background: #e5b869; opacity: 0.78; }
+    .aw-dots span:nth-child(3) { background: #76b583; opacity: 0.78; }
+
+    .aw-title {
+      font-family: var(--font-serif);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--aw-text);
+      letter-spacing: 0.1em;
+    }
+
+    .aw-badge {
+      font-size: 11px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--aw-accent-bg);
+      color: var(--aw-accent);
+      font-weight: 500;
+    }
+
+    .aw-body {
+      display: grid;
+      grid-template-columns: 215px 1fr 240px;
+      min-height: 410px;
+    }
+
+    .aw-sidebar {
+      background: var(--aw-panel);
+      border-right: 1px solid var(--aw-border);
+      padding: 14px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: background 0.45s ease;
+    }
+
+    .aw-tabs-mini {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--aw-bg);
+      border-radius: 8px;
+      padding: 3px;
+      font-size: 11.5px;
+      text-align: center;
+      color: var(--aw-muted);
+    }
+
+    .aw-tabs-mini span.on {
+      background: var(--aw-card);
+      color: var(--aw-text);
+      font-weight: 600;
+      border-radius: 6px;
+      padding: 3px 0;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+    }
+
+    .aw-tabs-mini span { padding: 3px 0; }
+
+    .aw-sec-label {
+      font-size: 11px;
+      color: var(--aw-muted);
+      letter-spacing: 0.06em;
+      padding: 4px 6px 0;
+    }
+
+    .aw-species-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .aw-sp-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 6px 8px;
+      border-radius: 9px;
+      border: none;
+      background: transparent;
+      color: var(--aw-text);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.2s ease, transform 0.2s ease;
+    }
+
+    .aw-sp-item:hover {
+      background: var(--aw-accent-bg);
+    }
+
+    .aw-sp-item.active {
+      background: var(--aw-accent-bg);
+      color: var(--aw-accent);
+      font-weight: 600;
+    }
+
+    .aw-sp-item img {
+      width: 24px;
+      height: 24px;
+      object-fit: contain;
+      flex-shrink: 0;
+    }
+
+    .aw-sp-count {
+      margin-left: auto;
+      font-size: 11px;
+      color: var(--aw-muted);
+    }
+
+    .aw-center {
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      background: var(--aw-bg);
+      transition: background 0.45s ease;
+    }
+
+    .aw-center-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--aw-muted);
+    }
+
+    .aw-center-head strong {
+      color: var(--aw-text);
+      font-weight: 600;
+    }
+
+    /* 3 Stage Views */
+    .aw-view { display: none; animation: stageFade 0.4s var(--ease-out); }
+    .aw-view.active { display: block; }
+
+    @keyframes stageFade {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .aw-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .aw-photo-card {
+      background: var(--aw-card);
+      border: 1px solid var(--aw-border);
+      border-radius: 12px;
+      padding: 12px 10px 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      transition: transform 0.3s var(--ease-out), border-color 0.25s ease, box-shadow 0.3s ease;
+    }
+
+    .aw-photo-card:hover {
+      transform: translateY(-3px);
+      border-color: var(--aw-accent);
+      box-shadow: 0 12px 24px -12px rgba(0, 0, 0, 0.16);
+    }
+
+    .aw-photo-card.active {
+      border-color: var(--aw-accent);
+      box-shadow: 0 0 0 2px var(--aw-accent-bg);
+    }
+
+    .aw-photo-thumb {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      border-radius: 8px;
+      background: radial-gradient(circle at 50% 45%, var(--aw-accent-bg), transparent 72%), var(--aw-panel);
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+
+    .aw-photo-thumb img {
+      width: 72%;
+      height: 72%;
+      object-fit: contain;
+      filter: drop-shadow(0 8px 14px rgba(0, 0, 0, 0.14));
+      transition: transform 0.45s var(--ease-out);
+    }
+
+    .aw-photo-card:hover .aw-photo-thumb img {
+      transform: scale(1.07);
+    }
+
+    .aw-photo-meta {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 12px;
+      color: var(--aw-text);
+    }
+
+    .aw-photo-meta span {
+      font-size: 10.5px;
+      color: var(--aw-muted);
+    }
+
+    /* Loupe Stage View */
+    .aw-loupe-canvas {
+      background: radial-gradient(circle at 50% 45%, var(--aw-accent-bg), transparent 68%), var(--aw-panel);
+      border: 1px solid var(--aw-border);
+      border-radius: 14px;
+      height: 256px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .aw-loupe-canvas img {
+      width: 184px;
+      height: 184px;
+      object-fit: contain;
+      filter: drop-shadow(0 18px 28px rgba(0, 0, 0, 0.18));
+      transition: transform 0.45s var(--ease-out);
+    }
+
+    .aw-loupe-canvas:hover img {
+      transform: scale(1.08);
+    }
+
+    .aw-loupe-pill {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      font-size: 11px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--aw-card);
+      border: 1px solid var(--aw-border);
+      color: var(--aw-accent);
+      font-weight: 500;
+    }
+
+    .aw-filmstrip {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+
+    .aw-film-item {
+      flex: 0 0 76px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+
+    .aw-film-box {
+      width: 76px;
+      height: 52px;
+      border-radius: 8px;
+      background: var(--aw-card);
+      border: 1.5px solid var(--aw-border);
+      display: grid;
+      place-items: center;
+      transition: border-color 0.2s ease;
+    }
+
+    .aw-film-item.active .aw-film-box {
+      border-color: var(--aw-accent);
+    }
+
+    .aw-film-box img {
+      width: 40px;
+      height: 40px;
+      object-fit: contain;
+    }
+
+    .aw-film-item small {
+      font-size: 10px;
+      color: var(--aw-muted);
+    }
+
+    /* Field Guide View */
+    .aw-guide-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .aw-guide-card {
+      background: var(--aw-card);
+      border: 1px solid var(--aw-border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .aw-guide-card img {
+      width: 56px;
+      height: 56px;
+      object-fit: contain;
+      flex-shrink: 0;
+    }
+
+    .aw-guide-info h4 {
+      font-family: var(--font-serif);
+      font-size: 14px;
+      color: var(--aw-text);
+      margin-bottom: 2px;
+    }
+
+    .aw-guide-info .latin {
+      font-family: var(--font-latin);
+      font-style: italic;
+      font-size: 12.5px;
+      color: var(--aw-muted);
+    }
+
+    .aw-guide-info .tag {
+      display: inline-block;
+      margin-top: 5px;
+      font-size: 10.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--aw-accent-bg);
+      color: var(--aw-accent);
+    }
+
+    /* Inspector */
+    .aw-inspector {
+      background: var(--aw-panel);
+      border-left: 1px solid var(--aw-border);
+      padding: 16px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--aw-text);
+      transition: background 0.45s ease;
+    }
+
+    .aw-insp-box {
+      background: var(--aw-card);
+      border: 1px solid var(--aw-border);
+      border-radius: 10px;
+      padding: 10px 11px;
+    }
+
+    .aw-insp-label {
+      font-size: 11px;
+      color: var(--aw-muted);
+      margin-bottom: 6px;
+      display: block;
+    }
+
+    .aw-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--aw-accent-bg);
+      color: var(--aw-accent);
+      font-weight: 600;
+      font-size: 12px;
+    }
+
+    .aw-kv {
+      display: flex;
+      justify-content: space-between;
+      padding: 3px 0;
+      color: var(--aw-muted);
+      font-size: 11.5px;
+    }
+
+    .aw-kv strong {
+      color: var(--aw-text);
+      font-weight: 500;
+    }
+
+    /* ==================== Stats Ribbon ==================== */
+    .stats-strip {
+      margin: 48px auto 76px;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+    }
+
+    .stat-card {
+      background: var(--paper-card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 22px 20px;
+      text-align: center;
+      backdrop-filter: blur(12px);
+      transition: transform 0.4s var(--ease-out), box-shadow 0.4s var(--ease-out);
+    }
+
+    .stat-card:hover {
+      transform: translateY(-4px);
+      box-shadow: var(--shadow-soft);
+    }
+
+    .stat-num {
+      font-family: var(--font-latin);
+      font-size: clamp(32px, 3.5vw, 44px);
+      font-weight: 600;
+      line-height: 1.05;
+      color: var(--celadon);
+      letter-spacing: -0.01em;
+    }
+
+    .stat-label {
+      margin-top: 6px;
+      font-size: 13px;
+      color: var(--ink-soft);
+    }
+
+    /* ==================== Section Headers ==================== */
+    .section {
+      padding: 72px 0;
+    }
+
+    .sec-head {
+      text-align: center;
+      max-width: 640px;
+      margin: 0 auto 48px;
+    }
+
+    .sec-kicker {
+      font-family: var(--font-latin);
+      font-style: italic;
+      font-size: 15px;
+      color: var(--celadon);
+      letter-spacing: 0.08em;
+      margin-bottom: 8px;
+    }
+
+    .sec-title {
+      font-family: var(--font-serif);
+      font-size: clamp(26px, 3.2vw, 38px);
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--ink);
+      margin-bottom: 12px;
+    }
+
+    .sec-desc {
+      font-size: 15px;
+      color: var(--ink-soft);
+    }
+
+    /* ==================== Feature Bento Grid ==================== */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 20px;
+    }
+
+    .feat-card {
+      position: relative;
+      background: var(--paper-card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 28px 26px 26px;
+      backdrop-filter: blur(14px);
+      overflow: hidden;
+      transition: transform 0.45s var(--ease-out), box-shadow 0.45s var(--ease-out), border-color 0.35s ease;
+      --mx: 50%;
+      --my: 50%;
+    }
+
+    .feat-card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(360px circle at var(--mx) var(--my), rgba(82, 138, 121, 0.11), transparent 65%);
+      opacity: 0;
+      transition: opacity 0.35s ease;
+      pointer-events: none;
+    }
+
+    .feat-card:hover::before {
+      opacity: 1;
+    }
+
+    .feat-card:hover {
+      transform: translateY(-6px);
+      border-color: rgba(57, 105, 92, 0.3);
+      box-shadow: var(--shadow-hover);
+    }
+
+    .feat-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+    }
+
+    .feat-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 13px;
+      background: var(--celadon-light);
+      color: var(--celadon);
+      display: grid;
+      place-items: center;
+      border: 1px solid rgba(57, 105, 92, 0.14);
+    }
+
+    .feat-bird-badge {
+      width: 50px;
+      height: 50px;
+      object-fit: contain;
+      opacity: 0.92;
+      filter: drop-shadow(0 8px 12px rgba(27, 46, 39, 0.12));
+      transition: transform 0.5s var(--ease-out);
+    }
+
+    .feat-card:hover .feat-bird-badge {
+      transform: scale(1.12) rotate(-4deg);
+    }
+
+    .feat-card h3 {
+      font-family: var(--font-serif);
+      font-size: 19px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 10px;
+      letter-spacing: 0.03em;
+    }
+
+    .feat-card p {
+      font-size: 14px;
+      color: var(--ink-soft);
+      line-height: 1.75;
+    }
+
+    .feat-tags {
+      margin-top: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    .feat-tags span {
+      font-size: 11.5px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(57, 105, 92, 0.08);
+      color: var(--celadon);
+    }
+
+    /* ==================== Bird Specimen Marquee Gallery ==================== */
+    .specimen-section {
+      padding: 68px 0;
+      overflow: hidden;
+    }
+
+    .marquee-wrap {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+      -webkit-mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+    }
+
+    .marquee-track {
+      display: flex;
+      gap: 18px;
+      width: max-content;
+      animation: marqueeLeft 46s linear infinite;
+    }
+
+    .marquee-track.reverse {
+      animation-name: marqueeRight;
+      animation-duration: 52s;
+    }
+
+    .marquee-track:hover {
+      animation-play-state: paused;
+    }
+
+    @keyframes marqueeLeft {
+      from { transform: translateX(0); }
+      to { transform: translateX(-50%); }
+    }
+
+    @keyframes marqueeRight {
+      from { transform: translateX(-50%); }
+      to { transform: translateX(0); }
+    }
+
+    .specimen-card {
+      width: 230px;
+      flex-shrink: 0;
+      background: rgba(255, 255, 255, 0.8);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 16px 18px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      backdrop-filter: blur(10px);
+      transition: transform 0.35s var(--ease-out), border-color 0.3s ease, box-shadow 0.35s ease;
+    }
+
+    .specimen-card:hover {
+      transform: translateY(-5px) scale(1.02);
+      border-color: rgba(57, 105, 92, 0.35);
+      box-shadow: var(--shadow-soft);
+    }
+
+    .specimen-card img {
+      width: 66px;
+      height: 66px;
+      object-fit: contain;
+      flex-shrink: 0;
+      filter: drop-shadow(0 8px 12px rgba(27, 46, 39, 0.14));
+      transition: transform 0.45s var(--ease-out);
+    }
+
+    .specimen-card:hover img {
+      transform: scale(1.12);
+    }
+
+    .specimen-card h4 {
+      font-family: var(--font-serif);
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 3px;
+    }
+
+    .specimen-card p {
+      font-family: var(--font-latin);
+      font-style: italic;
+      font-size: 13px;
+      color: var(--ink-muted);
+      line-height: 1.3;
+    }
+
+    /* ==================== Download Center ==================== */
+    .download-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 20px;
+      margin-bottom: 24px;
+    }
+
+    .dl-card {
+      position: relative;
+      background: var(--paper-card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 28px 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      backdrop-filter: blur(14px);
+      transition: transform 0.4s var(--ease-out), box-shadow 0.4s var(--ease-out), border-color 0.3s ease;
+    }
+
+    .dl-card:hover {
+      transform: translateY(-5px);
+      box-shadow: var(--shadow-hover);
+    }
+
+    .dl-card.recommended {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(235, 245, 240, 0.85));
+      border-color: rgba(57, 105, 92, 0.42);
+      box-shadow: var(--shadow-soft);
+    }
+
+    .dl-rec-pill {
+      position: absolute;
+      top: 18px;
+      right: 18px;
+      font-size: 11px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--celadon);
+      color: #faf9f4;
+      letter-spacing: 0.04em;
+      display: none;
+    }
+
+    .dl-card.recommended .dl-rec-pill {
+      display: inline-block;
+    }
+
+    .dl-os-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: var(--celadon-light);
+      color: var(--celadon);
+      display: grid;
+      place-items: center;
+    }
+
+    .dl-card h3 {
+      font-family: var(--font-serif);
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .dl-sub {
+      font-size: 13.5px;
+      color: var(--ink-soft);
+      min-height: 46px;
+    }
+
+    .dl-meta {
+      font-size: 12px;
+      color: var(--ink-muted);
+      padding-top: 4px;
+      border-top: 1px dashed var(--line);
+    }
+
+    .dl-btns {
+      margin-top: auto;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding-top: 6px;
+    }
+
+    .dl-btns .btn-primary {
+      flex: 1;
+    }
+
+    /* macOS tip & Changelog Accordions */
+    .info-panels {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+
+    details.elegant-panel {
+      background: var(--paper-card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 18px 22px;
+      backdrop-filter: blur(10px);
+    }
+
+    details.elegant-panel summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-serif);
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    details.elegant-panel summary::-webkit-details-marker { display: none; }
+
+    details.elegant-panel summary::after {
+      content: "+";
+      font-family: var(--font-sans);
+      font-size: 18px;
+      color: var(--celadon);
+      transition: transform 0.3s ease;
+    }
+
+    details.elegant-panel[open] summary::after {
+      transform: rotate(45deg);
+    }
+
+    .panel-body {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      font-size: 13.5px;
+      color: var(--ink-soft);
+    }
+
+    .panel-body ul {
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .code-copy {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--paper-deep);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--ink);
+      overflow-x: auto;
+    }
+
+    .copy-btn {
+      border: 1px solid var(--line-strong);
+      background: #ffffff;
+      color: var(--celadon);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: all 0.2s ease;
+    }
+
+    .copy-btn:hover {
+      background: var(--celadon);
+      color: #ffffff;
+      border-color: var(--celadon);
+    }
+
+    /* ==================== Footer ==================== */
+    .site-footer {
+      margin-top: 40px;
+      border-top: 1px solid var(--line);
+      background: rgba(237, 233, 222, 0.55);
+      padding: 42px 0;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .footer-note {
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .footer-links a {
+      text-decoration: none;
+      color: var(--ink-soft);
+      font-size: 13.5px;
+      transition: color 0.2s ease;
+    }
+
+    .footer-links a:hover {
+      color: var(--celadon);
+    }
+
+    /* ==================== Scroll Reveal ==================== */
+    .reveal {
+      opacity: 0;
+      transform: translateY(26px);
+      transition: opacity 0.85s var(--ease-out), transform 0.85s var(--ease-out);
+    }
+
+    .reveal.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* ==================== Responsive ==================== */
+    @media (max-width: 1024px) {
+      .hero-bird { opacity: 0.28 !important; }
+      .aw-body { grid-template-columns: 185px 1fr; }
+      .aw-inspector { display: none; }
+      .features-grid, .download-grid { grid-template-columns: repeat(2, 1fr); }
+      .stats-strip { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    @media (max-width: 720px) {
+      .nav-links { display: none; }
+      .hero { padding: 48px 0 28px; }
+      .hero-bird { display: none; }
+      .aw-body { grid-template-columns: 1fr; }
+      .aw-sidebar { display: none; }
+      .aw-grid { grid-template-columns: repeat(2, 1fr); }
+      .features-grid, .download-grid, .info-panels { grid-template-columns: 1fr; }
+      .stage-controls { justify-content: center; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+      #ambient-canvas { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="ambient-canvas" aria-hidden="true"></canvas>
+
+  <!-- Sticky Navigation -->
+  <header class="site-header" id="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <span class="seal-mark" aria-hidden="true">鸟羽</span>
+        <span class="brand-text">
+          <span class="brand-cn">鸟羽集</span>
+          <span class="brand-en">Bird Gallery Studio</span>
+        </span>
+      </a>
+
+      <ul class="nav-links">
+        <li><a href="#preview">界面预览</a></li>
+        <li><a href="#features">核心特色</a></li>
+        <li><a href="#specimens">中国飞羽</a></li>
+        <li><a href="#download">下载与日志</a></li>
+      </ul>
+
+      <div class="nav-actions">
+        <a class="btn btn-ghost btn-sm" href="https://github.com/cutehalo/BirdGalleryStudio" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="#download">免费下载 v1.1</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="hero-birds-stage" aria-hidden="true">
+        <div class="hero-bird left" data-parallax="0.12">
+          <img src="assets/birds/Alcedo_atthis.webp" alt="" />
+        </div>
+        <div class="hero-bird right" data-parallax="-0.1">
+          <img src="assets/birds/Chrysolophus_amherstiae.webp" alt="" />
+        </div>
+      </div>
+
+      <div class="container">
+        <div class="hero-eyebrow">
+          <span class="pulse-dot"></span>
+          <span>v1.1 现已发布 · Windows &amp; macOS 原生免安装桌面版</span>
+        </div>
+
+        <h1 class="hero-title">拾羽成集，<em>静览山河飞鸟</em></h1>
+
+        <p class="hero-subtitle">
+          专为观鸟人与生态摄影师打造的本地桌面图库。原图级高清看片、
+          中国观鸟记录中心与 eBird 清单联动，把每一次山野相遇静静收藏成册。
+        </p>
+
+        <div class="hero-cta">
+          <a id="hero-primary-dl" class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.1/BirdGalleryStudio-v1.1-win64.zip">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span id="hero-primary-dl-label">下载 Windows 便携版 (v1.1)</span>
+          </a>
+          <a class="btn btn-ghost" href="#download">查看全平台版本</a>
+        </div>
+
+        <p class="hero-meta">开源免费 · 100% 本地离线存储 · 无需云端上传，完整保留相机 RAW 与原图画质</p>
+
+        <div class="twig-divider" aria-hidden="true">
+          <span></span>
+          <svg width="26" height="16" viewBox="0 0 26 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
+            <path d="M2 10 C8 10, 12 4, 24 4" />
+            <path d="M10 8 C9 4, 12 2, 15 3" />
+            <path d="M16 6 C18 8, 21 9, 23 8" />
+          </svg>
+          <span></span>
+        </div>
+
+        <!-- Interactive App Window Showcase -->
+        <div class="stage-wrap" id="preview">
+          <div class="stage-controls">
+            <div class="segmented" role="tablist" aria-label="切换软件视图预览">
+              <button class="active" data-stage-view="grid" role="tab">网格浏览</button>
+              <button data-stage-view="loupe" role="tab">原图查看</button>
+              <button data-stage-view="guide" role="tab">中国鸟种图鉴</button>
+            </div>
+            <div class="theme-pills" aria-label="切换软件主题预览">
+              <span>试切主题：</span>
+              <button class="theme-dot active" data-aw-theme="qingci"><i style="background:#356c5e"></i>青瓷</button>
+              <button class="theme-dot" data-aw-theme="xuanzhi"><i style="background:#e8dec8"></i>宣纸</button>
+              <button class="theme-dot" data-aw-theme="songyan"><i style="background:#2a3531"></i>松烟</button>
+              <button class="theme-dot" data-aw-theme="xuanmo"><i style="background:#171a1f"></i>玄墨</button>
+            </div>
+          </div>
+
+          <div class="app-window" id="app-window" data-theme="qingci">
+            <div class="aw-topbar">
+              <div class="aw-dots"><span></span><span></span><span></span></div>
+              <div class="aw-title">鸟羽集 · Bird Gallery Studio</div>
+              <div class="aw-badge">v1.1 · 原图级渲染</div>
+            </div>
+
+            <div class="aw-body">
+              <!-- Sidebar -->
+              <aside class="aw-sidebar">
+                <div class="aw-tabs-mini">
+                  <span class="on">图库导航</span>
+                  <span>浏览磁盘</span>
+                </div>
+                <div class="aw-sec-label">鸟种图鉴 · 已收录</div>
+                <div class="aw-species-list" id="aw-species-list">
+                  <button class="aw-sp-item active" data-bird="0">
+                    <img src="assets/birds/Alcedo_atthis.webp" alt="普通翠鸟" />
+                    <span>普通翠鸟</span>
+                    <span class="aw-sp-count">28</span>
+                  </button>
+                  <button class="aw-sp-item" data-bird="1">
+                    <img src="assets/birds/Chrysolophus_amherstiae.webp" alt="白腹锦鸡" />
+                    <span>白腹锦鸡</span>
+                    <span class="aw-sp-count">16</span>
+                  </button>
+                  <button class="aw-sp-item" data-bird="2">
+                    <img src="assets/birds/Pitta_nympha.webp" alt="仙八色鸫" />
+                    <span>仙八色鸫</span>
+                    <span class="aw-sp-count">12</span>
+                  </button>
+                  <button class="aw-sp-item" data-bird="3">
+                    <img src="assets/birds/Paradoxornis_heudei.webp" alt="震旦鸦雀" />
+                    <span>震旦鸦雀</span>
+                    <span class="aw-sp-count">23</span>
+                  </button>
+                  <button class="aw-sp-item" data-bird="4">
+                    <img src="assets/birds/Bombycilla_garrulus.webp" alt="太平鸟" />
+                    <span>太平鸟</span>
+                    <span class="aw-sp-count">19</span>
+                  </button>
+                  <button class="aw-sp-item" data-bird="5">
+                    <img src="assets/birds/Aythya_baeri.webp" alt="青头潜鸭" />
+                    <span>青头潜鸭</span>
+                    <span class="aw-sp-count">11</span>
+                  </button>
+                </div>
+              </aside>
+
+              <!-- Center Stage -->
+              <div class="aw-center">
+                <div class="aw-center-head">
+                  <strong id="aw-view-caption">全部鸟片 · 网格视图</strong>
+                  <span>支持 RAW / JPG / HEIF 原图无损解码</span>
+                </div>
+
+                <!-- View 1: Grid -->
+                <div class="aw-view active" id="stage-grid">
+                  <div class="aw-grid" id="aw-photo-grid"></div>
+                </div>
+
+                <!-- View 2: Loupe -->
+                <div class="aw-view" id="stage-loupe">
+                  <div class="aw-loupe-canvas">
+                    <span class="aw-loupe-pill" id="loupe-res">6000×4000 原图 · HiDPI 1:1</span>
+                    <img id="loupe-main-img" src="assets/birds/Alcedo_atthis.webp" alt="原图查看预览" />
+                  </div>
+                  <div class="aw-filmstrip" id="aw-filmstrip"></div>
+                </div>
+
+                <!-- View 3: Field Guide -->
+                <div class="aw-view" id="stage-guide">
+                  <div class="aw-guide-grid" id="aw-guide-grid"></div>
+                </div>
+              </div>
+
+              <!-- Right Inspector -->
+              <aside class="aw-inspector">
+                <div class="aw-insp-box">
+                  <span class="aw-insp-label">鸟种图鉴归类</span>
+                  <span class="aw-chip" id="insp-species">普通翠鸟</span>
+                  <div style="margin-top:6px;font-family:var(--font-latin);font-style:italic;color:var(--aw-muted);font-size:13px;" id="insp-latin">Alcedo atthis</div>
+                </div>
+
+                <div class="aw-insp-box">
+                  <span class="aw-insp-label">时间与观鸟点</span>
+                  <div class="aw-kv"><span>拍摄日期</span><strong id="insp-date">2026-11-18</strong></div>
+                  <div class="aw-kv"><span>行政区划</span><strong id="insp-admin">广东 · 深圳市</strong></div>
+                  <div class="aw-kv"><span>观鸟点</span><strong id="insp-spot">深圳湾公园</strong></div>
+                </div>
+
+                <div class="aw-insp-box">
+                  <span class="aw-insp-label">拍摄参数 EXIF</span>
+                  <div class="aw-kv"><span>焦距</span><strong id="insp-focal">600 mm</strong></div>
+                  <div class="aw-kv"><span>曝光</span><strong id="insp-exp">f/4 · 1/2500s · ISO 400</strong></div>
+                </div>
+              </aside>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- Features -->
+    <section class="section" id="features"  style="padding: 0 0;">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div class="sec-kicker">Crafted for Birders &amp; Photographers</div>
+          <h2 class="sec-title">化繁为简，只为看清每一根羽纹</h2>
+          <p class="sec-desc">从存储卡挑片、鸟种归类到观鸟点与鸟种清单关联，每个交互都顺应野外拍鸟的真实工作流。</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feat-card reveal">
+            <div class="feat-top">
+              <div class="feat-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </div>
+              <img class="feat-bird-badge" src="assets/birds/Alcedo_atthis.webp" alt="普通翠鸟" />
+            </div>
+            <h3>原图级高清查看与 RAW 支持</h3>
+            <p>采用原生 C++ QImageReader 全分辨率直出与 HiDPI 物理像素 1:1 渲染，清晰数毛无发虚；内置 3 张 LRU 内存缓存与按需全尺寸 RAW 解码，切图顺滑不卡顿。</p>
+            <div class="feat-tags"><span>原图 1:1</span><span>CR3 / NEF / ARW</span><span>HiDPI 锐利</span></div>
+          </article>
+
+          <article class="feat-card reveal">
+            <div class="feat-top">
+              <div class="feat-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              </div>
+              <img class="feat-bird-badge" src="assets/birds/Chrysolophus_pictus.webp" alt="红腹锦鸡" />
+            </div>
+            <h3>个人鸟类收集成就图鉴</h3>
+            <p>完整打通郑四版与 AviList 名录的中文名与属名差异；支持拼音首字母秒搜，自动按目、科、种点亮你的个人生涯图鉴。</p>
+            <div class="feat-tags"><span>郑四版 × AviList</span><span>拼音首字母秒搜</span><span>生涯加新</span></div>
+          </article>
+
+          <article class="feat-card reveal">
+            <div class="feat-top">
+              <div class="feat-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+              </div>
+              <img class="feat-bird-badge" src="assets/birds/Ciconia_boyciana.webp" alt="东方白鹳" />
+            </div>
+            <h3>观鸟记录中心 &amp; eBird 双向联动</h3>
+            <p>一键导入中国观鸟记录中心报告、eBird <code>MyEBirdData.csv</code> 或同步 eBird 清单链接；标记照片时自动匹配当日观鸟记录，将当天见过的鸟种置顶推荐。</p>
+            <div class="feat-tags"><span>观鸟记录中心</span><span>eBird 同步</span><span>当日鸟种优先</span></div>
+          </article>
+
+          <article class="feat-card reveal">
+            <div class="feat-top">
+              <div class="feat-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+              </div>
+              <img class="feat-bird-badge" src="assets/birds/Cygnus_cygnus.webp" alt="大天鹅" />
+            </div>
+            <h3>省市双向联动与观鸟点合并</h3>
+            <p>覆盖全国 34 省与 452 地市，支持拼音首字母快速定位与一二级双向联动；内嵌地图选点自动纠偏，更支持在观鸟点设置中多选右键合并同名异写鸟点并同步更新照片。</p>
+            <div class="feat-tags"><span>省市双向联动</span><span>地图落针微调</span><span>多选右键合并</span></div>
+          </article>
+
+          <article class="feat-card reveal">
+            <div class="feat-top">
+              <div class="feat-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              </div>
+              <img class="feat-bird-badge" src="assets/birds/Aix_galericulata.webp" alt="鸳鸯" />
+            </div>
+            <h3>磁盘直览与已整理归档导入</h3>
+            <p>无需复制照片即可直接浏览任意硬盘目录或存储卡；导入照片时可自由选择“未整理导入”或“已整理目录入库”，自动识别文件夹中的鸟种与常用观鸟点。</p>
+            <div class="feat-tags"><span>不移动原文件</span><span>智能识别目录</span><span>极速异步加载</span></div>
+          </article>
+
+          <article class="feat-card reveal">
+            <div class="feat-top">
+              <div class="feat-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+              </div>
+              <img class="feat-bird-badge" src="assets/birds/Aethopyga_ignicauda.webp" alt="火尾太阳鸟" />
+            </div>
+            <h3>四套淡雅主题与安全删片</h3>
+            <p>内置青瓷、宣纸、松烟、玄墨四套高对比度主题与极简弹出式日历；支持网格与底部胶片栏多选按 Delete 移入系统回收站，配合 10 步撤销，安心整理不怕误删。</p>
+            <div class="feat-tags"><span>明暗四套主题</span><span>安全移入回收站</span><span>10 步撤销</span></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bird Specimen Marquee -->
+    <section class="specimen-section" id="specimens">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div class="sec-kicker">Chinese Avifauna Specimen Gallery</div>
+          <h2 class="sec-title">千羽入画，每一种鸟都有专属相册</h2>
+          <p class="sec-desc">从湿地涉禽到高山林鸟，万千图鉴一览无余。</p>
+        </div>
+      </div>
+
+      <div class="marquee-wrap" aria-label="中国鸟类贴纸展示">
+        <div class="marquee-track" id="marquee-row-1"></div>
+        <div class="marquee-track reverse" id="marquee-row-2"></div>
+      </div>
+    </section>
+
+    <!-- Download Center -->
+    <section class="section" id="download">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div class="sec-kicker">Download · Release v1.1</div>
+          <h2 class="sec-title">立即下载 鸟羽集 v1.1</h2>
+          <p class="sec-desc">全部安装包均由 GitHub Actions 自动构建并校验通过，下载解压即可使用，无需配置 Python 环境。</p>
+        </div>
+
+        <div class="download-grid reveal">
+          <!-- Windows -->
+          <div class="dl-card" data-os-card="windows">
+            <span class="dl-rec-pill">适合当前设备</span>
+            <div class="dl-os-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.55L10.35 4.5v7.1H3V5.55zm0 12.9l7.35 1.05v-7.05H3v6zm8.25 1.18L21 21v-8.55h-9.75v7.18zm0-15.26v7.23H21V3l-9.75 1.37z"/></svg>
+            </div>
+            <h3>Windows 64 位</h3>
+            <p class="dl-sub">单文件绿色免安装便携版，解压后双击 <code>BirdGalleryStudio.exe</code> 即可运行。</p>
+            <div class="dl-meta">支持 Windows 10 / 11 (x64) · 约 232 MB</div>
+            <div class="dl-btns">
+              <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.1/BirdGalleryStudio-v1.1-win64.zip">下载 .zip 便携版</a>
+            </div>
+          </div>
+
+          <!-- macOS Apple Silicon -->
+          <div class="dl-card" data-os-card="mac-arm">
+            <span class="dl-rec-pill">适合当前设备</span>
+            <div class="dl-os-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.7-.115 1.85-1 2.96 1.07.08 2.16-.52 2.82-1.33z"/></svg>
+            </div>
+            <h3>macOS · Apple Silicon</h3>
+            <p class="dl-sub">专为 M1 / M2 / M3 / M4 芯片原生编译，拖入“应用程序”文件夹即可使用。</p>
+            <div class="dl-meta">macOS 12+ (arm64) · DMG 约 258 MB</div>
+            <div class="dl-btns">
+              <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.1/BirdGalleryStudio-v1.1-macos-arm64.dmg">下载 .dmg</a>
+              <a class="btn btn-ghost btn-sm" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.1/BirdGalleryStudio-v1.1-macos-arm64.zip">.zip</a>
+            </div>
+          </div>
+
+          <!-- macOS Intel -->
+          <div class="dl-card" data-os-card="mac-intel">
+            <span class="dl-rec-pill">适合当前设备</span>
+            <div class="dl-os-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.7-.115 1.85-1 2.96 1.07.08 2.16-.52 2.82-1.33z"/></svg>
+            </div>
+            <h3>macOS · Intel</h3>
+            <p class="dl-sub">面向 Intel 处理器 Mac 机型构建，同样提供标准 <code>.dmg</code> 镜像与 <code>.zip</code> 压缩包。</p>
+            <div class="dl-meta">macOS 12+ (x86_64) · DMG 约 276 MB</div>
+            <div class="dl-btns">
+              <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.1/BirdGalleryStudio-v1.1-macos-intel-x64.dmg">下载 .dmg</a>
+              <a class="btn btn-ghost btn-sm" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.1/BirdGalleryStudio-v1.1-macos-intel-x64.zip">.zip</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="info-panels reveal">
+          <details class="elegant-panel" open>
+            <summary>v1.1 更新日志亮点</summary>
+            <div class="panel-body">
+              <ul>
+                <li><strong>原图级高清查看</strong>：原生 C++ 全分辨率解码、HiDPI 1:1 渲染与按需全尺寸 RAW 解码。</li>
+                <li><strong>1,673 种中国鸟类图标全覆盖</strong>：打通郑四版与 AviList 名录差异，不再缺失图标。</li>
+                <li><strong>中国省市双向联动</strong>：34 省 + 452 地市拼音秒搜、全文本框展开与自治区全名显示。</li>
+                <li><strong>观鸟点多选右键合并</strong>：统一常用/记录/照片地点并同步修改关联照片。</li>
+                <li><strong>网格与胶片栏安全删片</strong>：支持多选右键或 Delete 确认后移入系统回收站。</li>
+                <li><strong>eBird 同步修复与精简</strong>：修复个人鸟点空响应报错，统一保留原名与纯日期。</li>
+              </ul>
+            </div>
+          </details>
+
+          <details class="elegant-panel" open>
+            <summary>macOS 首次打开提示与开源地址</summary>
+            <div class="panel-body">
+              <p>因开源个人项目未购买苹果开发者签名，macOS 首次打开若提示“无法验证开发者”或“已损坏”，将应用拖入“应用程序”后在终端执行一行解除隔离命令即可正常打开：</p>
+              <div class="code-copy">
+                <code id="mac-cmd">xattr -cr /Applications/BirdGalleryStudio.app</code>
+                <button class="copy-btn" id="copy-mac-cmd" type="button">复制</button>
+              </div>
+              <p style="margin-top:12px;">
+                需要查看全部历史版本或源代码？前往
+                <a href="https://github.com/cutehalo/BirdGalleryStudio/releases/tag/v1.1" target="_blank" rel="noopener" style="color:var(--celadon);font-weight:500;">GitHub Release v1.1 页面 ↗</a>
+              </p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="brand">
+        <span class="seal-mark" aria-hidden="true">鸟羽</span>
+        <span class="brand-text">
+          <span class="brand-cn">鸟羽集</span>
+          <span class="brand-en">Bird Gallery Studio · v1.1</span>
+        </span>
+      </div>
+      <p class="footer-note">静心观鸟，妥善留片 · 本地桌面生态图库项目</p>
+      <div class="footer-links">
+        <a href="https://github.com/cutehalo/BirdGalleryStudio" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a href="https://github.com/cutehalo/BirdGalleryStudio/releases/tag/v1.1" target="_blank" rel="noopener">Release v1.1</a>
+        <a href="#top">回到顶部 ↑</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      // ==================== 1. Bird Specimen Data ====================
+      const BIRDS = [
+        { cn: "普通翠鸟", sci: "Alcedo atthis", img: "assets/birds/Alcedo_atthis.webp", date: "2026-11-18", admin: "广东 · 深圳市", spot: "深圳湾公园", focal: "600 mm", exp: "f/4 · 1/2500s · ISO 400", res: "6000×4000 原图 · HiDPI 1:1", count: 28 },
+        { cn: "白腹锦鸡", sci: "Chrysolophus amherstiae", img: "assets/birds/Chrysolophus_amherstiae.webp", date: "2026-10-14", admin: "云南 · 大理白族自治州", spot: "苍山林区", focal: "500 mm", exp: "f/4 · 1/1600s · ISO 640", res: "8192×5464 RAW预览 · HiDPI 1:1", count: 16 },
+        { cn: "仙八色鸫", sci: "Pitta nympha", img: "assets/birds/Pitta_nympha.webp", date: "2026-06-14", admin: "浙江 · 杭州市", spot: "天目山林区", focal: "500 mm", exp: "f/4 · 1/1000s · ISO 1250", res: "7008×4672 原图 · HiDPI 1:1", count: 12 },
+        { cn: "震旦鸦雀", sci: "Paradoxornis heudei", img: "assets/birds/Paradoxornis_heudei.webp", date: "2026-11-05", admin: "上海 · 崇明区", spot: "东滩芦苇湿地", focal: "400 mm", exp: "f/2.8 · 1/3200s · ISO 320", res: "6000×4000 原图 · HiDPI 1:1", count: 23 },
+        { cn: "太平鸟", sci: "Bombycilla garrulus", img: "assets/birds/Bombycilla_garrulus.webp", date: "2026-11-26", admin: "北京 · 朝阳区", spot: "奥林匹克森林公园", focal: "600 mm", exp: "f/5.6 · 1/2000s · ISO 500", res: "6720×4480 原图 · HiDPI 1:1", count: 19 },
+        { cn: "青头潜鸭", sci: "Aythya baeri", img: "assets/birds/Aythya_baeri.webp", date: "2026-11-22", admin: "湖北 · 武汉市", spot: "府河湿地", focal: "800 mm", exp: "f/6.3 · 1/2500s · ISO 400", res: "6000×4000 原图 · HiDPI 1:1", count: 11 },
+        { cn: "红腹锦鸡", sci: "Chrysolophus pictus", img: "assets/birds/Chrysolophus_pictus.webp" },
+        { cn: "东方白鹳", sci: "Ciconia boyciana", img: "assets/birds/Ciconia_boyciana.webp" },
+        { cn: "火尾太阳鸟", sci: "Aethopyga ignicauda", img: "assets/birds/Aethopyga_ignicauda.webp" },
+        { cn: "大天鹅", sci: "Cygnus cygnus", img: "assets/birds/Cygnus_cygnus.webp" },
+        { cn: "鸳鸯", sci: "Aix galericulata", img: "assets/birds/Aix_galericulata.webp" },
+        { cn: "白鹇", sci: "Lophura nycthemera", img: "assets/birds/Lophura_nycthemera.webp" },
+        { cn: "红腹角雉", sci: "Tragopan temminckii", img: "assets/birds/Tragopan_temminckii.webp" },
+        { cn: "三趾翠鸟", sci: "Ceyx erithaca", img: "assets/birds/Ceyx_erithaca.webp" },
+        { cn: "水雉", sci: "Hydrophasianus chirurgus", img: "assets/birds/Hydrophasianus_chirurgus.webp" },
+        { cn: "金胸歌鸲", sci: "Calliope pectardens", img: "assets/birds/Calliope_pectardens.webp" }
+      ];
+
+      // ==================== 2. Interactive App Stage ====================
+      const appWindow = document.getElementById("app-window");
+      const gridEl = document.getElementById("aw-photo-grid");
+      const filmEl = document.getElementById("aw-filmstrip");
+      const guideEl = document.getElementById("aw-guide-grid");
+      const stageBirds = BIRDS.slice(0, 6);
+      let activeIdx = 0;
+
+      function renderStageCards() {
+        gridEl.innerHTML = stageBirds.map((b, i) => `
+          <div class="aw-photo-card ${i === activeIdx ? "active" : ""}" data-bird="${i}">
+            <div class="aw-photo-thumb"><img src="${b.img}" alt="${b.cn}" /></div>
+            <div class="aw-photo-meta"><strong>${b.cn}</strong><span>${b.date.slice(5)}</span></div>
+          </div>
+        `).join("");
+
+        filmEl.innerHTML = stageBirds.map((b, i) => `
+          <div class="aw-film-item ${i === activeIdx ? "active" : ""}" data-bird="${i}">
+            <div class="aw-film-box"><img src="${b.img}" alt="${b.cn}" /></div>
+            <small>${b.cn}</small>
+          </div>
+        `).join("");
+
+        guideEl.innerHTML = stageBirds.map((b) => `
+          <div class="aw-guide-card">
+            <img src="${b.img}" alt="${b.cn}" />
+            <div class="aw-guide-info">
+              <h4>${b.cn}</h4>
+              <div class="latin">${b.sci}</div>
+              <span class="tag">已收录 ${b.count} 张 · ${b.spot}</span>
+            </div>
+          </div>
+        `).join("");
+      }
+
+      function selectBird(idx) {
+        activeIdx = idx;
+        const b = stageBirds[idx];
+        document.querySelectorAll("#aw-species-list .aw-sp-item").forEach((el, i) => el.classList.toggle("active", i === idx));
+        document.querySelectorAll(".aw-photo-card").forEach((el, i) => el.classList.toggle("active", i === idx));
+        document.querySelectorAll(".aw-film-item").forEach((el, i) => el.classList.toggle("active", i === idx));
+        document.getElementById("loupe-main-img").src = b.img;
+        document.getElementById("loupe-res").textContent = b.res;
+        document.getElementById("insp-species").textContent = b.cn;
+        document.getElementById("insp-latin").textContent = b.sci;
+        document.getElementById("insp-date").textContent = b.date;
+        document.getElementById("insp-admin").textContent = b.admin;
+        document.getElementById("insp-spot").textContent = b.spot;
+        document.getElementById("insp-focal").textContent = b.focal;
+        document.getElementById("insp-exp").textContent = b.exp;
+      }
+
+      renderStageCards();
+      selectBird(0);
+
+      document.getElementById("app-window").addEventListener("click", (e) => {
+        const hit = e.target.closest("[data-bird]");
+        if (hit) selectBird(Number(hit.dataset.bird));
+      });
+
+      const captions = {
+        grid: "全部鸟片 · 网格视图",
+        loupe: "高清原图 · 查看视图（底部胶片栏支持多选 Delete）",
+        guide: "中国鸟类生涯图鉴 · 已点亮物种"
+      };
+      document.querySelectorAll("[data-stage-view]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const v = btn.dataset.stageView;
+          document.querySelectorAll("[data-stage-view]").forEach((b) => b.classList.toggle("active", b === btn));
+          document.querySelectorAll(".aw-view").forEach((el) => el.classList.toggle("active", el.id === `stage-${v}`));
+          document.getElementById("aw-view-caption").textContent = captions[v];
+        });
+      });
+
+      document.querySelectorAll("[data-aw-theme]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const t = btn.dataset.awTheme;
+          appWindow.setAttribute("data-theme", t);
+          document.querySelectorAll("[data-aw-theme]").forEach((b) => b.classList.toggle("active", b === btn));
+        });
+      });
+
+      // ==================== 3. Dual-Row Bird Marquee ====================
+      function fillMarquee(elId, list) {
+        const html = list.map((b) => `
+          <div class="specimen-card">
+            <img src="${b.img}" alt="${b.cn}" loading="lazy" />
+            <div>
+              <h4>${b.cn}</h4>
+              <p>${b.sci}</p>
+            </div>
+          </div>
+        `).join("");
+        document.getElementById(elId).innerHTML = html + html;
+      }
+      fillMarquee("marquee-row-1", BIRDS.slice(0, 8));
+      fillMarquee("marquee-row-2", BIRDS.slice(8, 16));
+
+      // ==================== 4. OS Auto-Detection for Download CTA ====================
+      const ua = navigator.userAgent || "";
+      const plat = navigator.platform || "";
+      let detected = "windows";
+      if (/Mac/i.test(plat) || /Macintosh/i.test(ua)) {
+        // Most modern Macs are Apple Silicon; highlight arm64 by default
+        detected = "mac-arm";
+      }
+      const recCard = document.querySelector(`[data-os-card="${detected}"]`);
+      if (recCard) recCard.classList.add("recommended");
+      const heroBtn = document.getElementById("hero-primary-dl");
+      const heroLbl = document.getElementById("hero-primary-dl-label");
+      if (detected === "mac-arm") {
+        heroBtn.href = "https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.1/BirdGalleryStudio-v1.1-macos-arm64.dmg";
+        heroLbl.textContent = "下载 macOS Apple Silicon 版 (v1.1)";
+      }
+
+      // Copy macOS command
+      const copyBtn = document.getElementById("copy-mac-cmd");
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(document.getElementById("mac-cmd").textContent);
+          copyBtn.textContent = "已复制 ✓";
+          setTimeout(() => { copyBtn.textContent = "复制"; }, 1800);
+        } catch {
+          copyBtn.textContent = "请手动复制";
+        }
+      });
+
+      // ==================== 5. Scroll Header, Reveal, Counters & Card Sheen ====================
+      const header = document.getElementById("site-header");
+      const parallaxEls = [...document.querySelectorAll("[data-parallax]")];
+
+      function onScroll() {
+        const y = window.scrollY || 0;
+        header.classList.toggle("scrolled", y > 16);
+        parallaxEls.forEach((el) => {
+          const factor = parseFloat(el.dataset.parallax || "0");
+          el.style.transform = `translate3d(0, ${y * factor}px, 0)`;
+        });
+      }
+      window.addEventListener("scroll", onScroll, { passive: true });
+      onScroll();
+
+      const io = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          entry.target.classList.add("visible");
+          entry.target.querySelectorAll("[data-count]").forEach((numEl) => {
+            if (numEl.dataset.animated) return;
+            numEl.dataset.animated = "1";
+            const target = Number(numEl.dataset.count);
+            const suffix = numEl.dataset.suffix || "";
+            const start = performance.now();
+            const dur = 1100;
+            function tick(now) {
+              const p = Math.min(1, (now - start) / dur);
+              const eased = 1 - Math.pow(1 - p, 3);
+              const val = Math.round(target * eased);
+              numEl.textContent = val.toLocaleString("en-US") + suffix;
+              if (p < 1) requestAnimationFrame(tick);
+            }
+            requestAnimationFrame(tick);
+          });
+          io.unobserve(entry.target);
+        });
+      }, { threshold: 0.14 });
+
+      document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
+
+      document.querySelectorAll(".feat-card").forEach((card) => {
+        card.addEventListener("pointermove", (e) => {
+          const r = card.getBoundingClientRect();
+          card.style.setProperty("--mx", `${e.clientX - r.left}px`);
+          card.style.setProperty("--my", `${e.clientY - r.top}px`);
+        });
+      });
+
+      // ==================== 6. Serene Gliding Bird Silhouettes & Feather Motes Canvas ====================
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const canvas = document.getElementById("ambient-canvas");
+      if (!reduceMotion && canvas) {
+        const ctx = canvas.getContext("2d");
+        let w = 0, h = 0, dpr = Math.min(window.devicePixelRatio || 1, 2);
+        let mx = 0.5, my = 0.3;
+
+        function resize() {
+          w = window.innerWidth;
+          h = window.innerHeight;
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        resize();
+        window.addEventListener("resize", resize);
+        window.addEventListener("pointermove", (e) => {
+          mx = e.clientX / Math.max(1, w);
+          my = e.clientY / Math.max(1, h);
+        }, { passive: true });
+
+        // Soft sunlit floating feather motes
+        const motes = Array.from({ length: 24 }, () => ({
+          x: Math.random() * window.innerWidth,
+          y: Math.random() * window.innerHeight,
+          r: 1.3 + Math.random() * 2.4,
+          vx: 0.08 + Math.random() * 0.18,
+          vy: -0.05 + Math.random() * 0.14,
+          phase: Math.random() * Math.PI * 2,
+          alpha: 0.08 + Math.random() * 0.16
+        }));
+
+        // Distant ink-wash gliding swallows / cranes
+        const silhouettes = Array.from({ length: 7 }, (_, i) => ({
+          x: Math.random() * window.innerWidth,
+          y: 55 + i * 36 + Math.random() * 40,
+          scale: 0.52 + (i % 3) * 0.24,
+          speed: 0.32 + (i % 4) * 0.12,
+          phase: Math.random() * Math.PI * 2,
+          alpha: 0.07 + (i % 3) * 0.032
+        }));
+
+        function drawBirdSilhouette(x, y, s, flap, alpha) {
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.scale(s, s);
+          ctx.strokeStyle = `rgba(43, 82, 71, ${alpha})`;
+          ctx.lineWidth = 1.65;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          const wingY = Math.sin(flap) * 6.5;
+          ctx.moveTo(-14, wingY - 2);
+          ctx.quadraticCurveTo(-7, -7 + wingY * 0.4, 0, 0);
+          ctx.quadraticCurveTo(7, -7 + wingY * 0.4, 14, wingY - 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        let rafId = 0;
+        function render(t) {
+          ctx.clearRect(0, 0, w, h);
+          const px = (mx - 0.5) * 18;
+          const py = (my - 0.5) * 12;
+
+          for (const m of motes) {
+            m.x += m.vx + Math.sin(t * 0.0005 + m.phase) * 0.12;
+            m.y += m.vy + Math.cos(t * 0.0004 + m.phase) * 0.08;
+            if (m.x > w + 20) m.x = -20;
+            if (m.y > h + 20) m.y = -20;
+            if (m.y < -20) m.y = h + 20;
+            ctx.beginPath();
+            ctx.fillStyle = `rgba(65, 114, 99, ${m.alpha})`;
+            ctx.arc(m.x + px * 0.5, m.y + py * 0.5, m.r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          for (const b of silhouettes) {
+            b.x += b.speed;
+            const driftY = Math.sin(t * 0.0008 + b.phase) * 9;
+            if (b.x > w + 60) {
+              b.x = -60;
+              b.y = 45 + Math.random() * Math.min(340, h * 0.42);
+            }
+            drawBirdSilhouette(b.x + px * b.scale, b.y + driftY + py * b.scale, b.scale, t * 0.0042 + b.phase, b.alpha);
+          }
+
+          rafId = requestAnimationFrame(render);
+        }
+
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) cancelAnimationFrame(rafId);
+          else rafId = requestAnimationFrame(render);
+        });
+        rafId = requestAnimationFrame(render);
+      }
+    })();
+  </script>
+</body>
+</html>
