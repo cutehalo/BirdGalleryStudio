@@ -46,12 +46,25 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          $out = (& uv run pytest -v 2>&1 | Out-String)
-          Write-Host $out
-          if ($out -notmatch "passed" -or $out -cmatch "FAILED|ERROR") {
-            Write-Error "Pytest failed!"
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          $xmlPath = "build/pytest-win.xml"
+          Remove-Item $xmlPath -ErrorAction SilentlyContinue
+          & uv run pytest -v --junitxml=$xmlPath
+          if (-not (Test-Path $xmlPath)) {
+            Write-Error "Pytest did not produce JUnit XML report!"
             exit 1
           }
+          [xml]$report = Get-Content $xmlPath
+          $suite = $report.testsuites.testsuite
+          $total = [int]$suite.tests
+          $failures = [int]$suite.failures
+          $errors = [int]$suite.errors
+          Write-Host "JUnit summary: tests=$total, failures=$failures, errors=$errors"
+          if ($total -le 0 -or $failures -gt 0 -or $errors -gt 0) {
+            Write-Error "Pytest failed (failures=$failures, errors=$errors)!"
+            exit 1
+          }
+          exit 0
 
       - name: Build BirdGalleryStudio.exe via PyInstaller
         shell: pwsh

@@ -55,7 +55,29 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          uv run pytest -v
+          mkdir -p build
+          rm -f build/pytest-mac.xml
+          set +e
+          uv run pytest -v --junitxml=build/pytest-mac.xml
+          PYTEST_RC=$?
+          set -e
+          python3 - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          p = Path("build/pytest-mac.xml")
+          if not p.exists():
+              print("ERROR: Pytest did not produce JUnit XML report!", file=sys.stderr)
+              sys.exit(1)
+          root = ET.parse(p).getroot()
+          suite = root.find("testsuite") if root.tag == "testsuites" else root
+          total = int(suite.attrib.get("tests", "0"))
+          failures = int(suite.attrib.get("failures", "0"))
+          errors = int(suite.attrib.get("errors", "0"))
+          print(f"JUnit summary: tests={total}, failures={failures}, errors={errors}")
+          if total <= 0 or failures > 0 or errors > 0:
+              sys.exit(1)
+          PY
 
       - name: Build BirdGalleryStudio.app via PyInstaller
         shell: bash
