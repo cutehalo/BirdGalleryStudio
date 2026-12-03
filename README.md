@@ -217,8 +217,8 @@ BirdGalleryStudio/
 ├── data/
 │   ├── taxonomy_cn.csv            # 内置 11,012 种世界鸟类与 1,416 种中国鸟类名录及拼音索引
 │   ├── ebird_species_codes.json   # 10,000+ eBird 物种代码与繁简/异名映射表
-│   ├── sticker_aliases.json       # 鸟类目/科微缩图标映射配置
-│   └── mini_stickers/             # 导航树鸟类科属图标资源
+│   ├── sticker_aliases.json       # 鸟类微缩图标异名映射与雪碧图坐标索引
+│   └── stickers_atlas.webp        # 1,673 种鸟类导航树微缩图标单张雪碧图图集
 ├── scripts/
 │   ├── build_exe.py               # 跨平台 PyInstaller 单命令构建与签名脚本 (Windows .exe / macOS .app)
 │   └── package_release.py         # 纯净版发行压缩包与 SHA-256 校验生成脚本
