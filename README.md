@@ -220,7 +220,7 @@ BirdGalleryStudio/
 │   ├── taxonomy_cn.csv            # 内置 11,012 种世界鸟类与 1,416 种中国鸟类名录及拼音索引
 │   ├── ebird_species_codes.json   # 10,000+ eBird 物种代码与繁简/异名映射表
 │   ├── sticker_aliases.json       # 鸟类微缩图标异名映射与雪碧图坐标索引
-│   └── stickers_atlas.webp        # 1,673 种鸟类导航树微缩图标单张雪碧图图集
+│   └── stickers_atlas_anime.webp  # 1,673 种鸟类导航树微缩图标单张雪碧图图集
 ├── scripts/
 │   ├── build_exe.py               # 跨平台 PyInstaller 单命令构建与签名脚本 (Windows .exe / macOS .app)
 │   └── package_release.py         # 纯净版发行压缩包与 SHA-256 校验生成脚本
@@ -275,4 +275,4 @@ BirdGalleryStudio/
 ### 3. 鸟类名录数据与视觉素材声明
 
 - **鸟类分类名录与编码**：内置名录与映射参考公开鸟类分类体系（《中国鸟类分类与分布名录（第四版）》、AviList、eBird 物种编码），仅用于个人观鸟记录与图库整理。
-- **鸟类图标与插画素材**：项目内的鸟类微缩图标图集（`data/stickers_atlas.webp`）及宣传页鸟类插画（`docs/assets/birds/`）归各自原作者所有，遵循其原有授权范围，**不随本项目代码 GPL-3.0 协议一并授予独立商业转售或二次授权**。如有版权疑问，请联系仓库维护者及时处理。
+- **鸟类图标与插画素材**：项目内的鸟类微缩图标图集（`data/stickers_atlas_anime.webp`）及宣传页鸟类插画（`docs/assets/birds/`）归各自原作者所有，遵循其原有授权范围，**不随本项目代码 GPL-3.0 协议一并授予独立商业转售或二次授权**。如有版权疑问，请联系仓库维护者及时处理。
