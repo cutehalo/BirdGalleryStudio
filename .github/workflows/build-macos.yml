@@ -103,10 +103,11 @@ jobs:
           mkdir -p releases stage_mac
           cp -R dist/BirdGalleryStudio.app stage_mac/BirdGalleryStudio.app
           cp README.md stage_mac/README.md
+          if [ -f "LICENSE" ]; then cp LICENSE stage_mac/LICENSE; fi
           ln -s /Applications stage_mac/Applications
 
-          ZIP_NAME="BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.zip"
-          DMG_NAME="BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.dmg"
+          ZIP_NAME="BirdGalleryStudio-v1.2-${{ matrix.asset_suffix }}.zip"
+          DMG_NAME="BirdGalleryStudio-v1.2-${{ matrix.asset_suffix }}.dmg"
 
           # Use macOS native ditto so Qt6 framework symlinks & signatures stay intact
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/BirdGalleryStudio.app "releases/${ZIP_NAME}"
@@ -119,33 +120,33 @@ jobs:
       - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}
+          name: BirdGalleryStudio-v1.2-${{ matrix.asset_suffix }}
           path: |
-            releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.zip
-            releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.dmg
+            releases/BirdGalleryStudio-v1.2-${{ matrix.asset_suffix }}.zip
+            releases/BirdGalleryStudio-v1.2-${{ matrix.asset_suffix }}.dmg
             releases/*.sha256
 
-      - name: Attach macOS archives to GitHub Release v1.1
+      - name: Attach macOS archives to GitHub Release v1.2
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ASSETS=(
-            "releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.zip"
-            "releases/BirdGalleryStudio-v1.1-${{ matrix.asset_suffix }}.dmg"
+            "releases/BirdGalleryStudio-v1.2-${{ matrix.asset_suffix }}.zip"
+            "releases/BirdGalleryStudio-v1.2-${{ matrix.asset_suffix }}.dmg"
           )
-          if gh release view v1.1 >/dev/null 2>&1; then
-            gh release upload v1.1 "${ASSETS[@]}" --clobber
+          if gh release view v1.2 >/dev/null 2>&1; then
+            gh release upload v1.2 "${ASSETS[@]}" --clobber
           else
-            if [ -f "RELEASE_NOTES_v1.1.md" ]; then
-              gh release create v1.1 "${ASSETS[@]}" \
-                --title "鸟羽集 · Bird Gallery Studio v1.1" \
-                --notes-file RELEASE_NOTES_v1.1.md \
-                || gh release upload v1.1 "${ASSETS[@]}" --clobber
+            if [ -f "RELEASE_NOTES_v1.2.md" ]; then
+              gh release create v1.2 "${ASSETS[@]}" \
+                --title "鸟羽集 · Bird Gallery Studio v1.2" \
+                --notes-file RELEASE_NOTES_v1.2.md \
+                || gh release upload v1.2 "${ASSETS[@]}" --clobber
             else
-              gh release create v1.1 "${ASSETS[@]}" \
-                --title "鸟羽集 · Bird Gallery Studio v1.1" \
-                --notes "鸟羽集 · Bird Gallery Studio v1.1（含 macOS 与 Windows 免安装发布包）" \
-                || gh release upload v1.1 "${ASSETS[@]}" --clobber
+              gh release create v1.2 "${ASSETS[@]}" \
+                --title "鸟羽集 · Bird Gallery Studio v1.2" \
+                --notes "鸟羽集 · Bird Gallery Studio v1.2（含 macOS 与 Windows 免安装发布包）" \
+                || gh release upload v1.2 "${ASSETS[@]}" --clobber
             fi
           fi
