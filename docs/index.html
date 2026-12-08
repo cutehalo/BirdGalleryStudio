@@ -1824,8 +1824,8 @@
               <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.55L10.35 4.5v7.1H3V5.55zm0 12.9l7.35 1.05v-7.05H3v6zm8.25 1.18L21 21v-8.55h-9.75v7.18zm0-15.26v7.23H21V3l-9.75 1.37z"/></svg>
             </div>
             <h3>Windows 64 位</h3>
-            <p class="dl-sub">单文件绿色免安装便携版，解压后双击 <code>BirdGalleryStudio.exe</code> 即可运行。</p>
-            <div class="dl-meta">支持 Windows 10 / 11 (x64) · 约 232 MB</div>
+            <p class="dl-sub">极速秒启绿色免安装便携目录版（无冗余内置浏览器，启动仅约 2 秒），解压后双击 <code>BirdGalleryStudio.exe</code> 即可运行。</p>
+            <div class="dl-meta">支持 Windows 10 / 11 (x64) · 仅约 60 MB</div>
             <div class="dl-btns">
               <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-win64.zip">下载 .zip 便携版</a>
             </div>
@@ -1838,8 +1838,8 @@
               <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.7-.115 1.85-1 2.96 1.07.08 2.16-.52 2.82-1.33z"/></svg>
             </div>
             <h3>macOS · Apple Silicon</h3>
-            <p class="dl-sub">专为 M1 / M2 / M3 / M4 芯片原生编译，拖入“应用程序”文件夹即可使用。</p>
-            <div class="dl-meta">macOS 12+ (arm64) · DMG 约 258 MB</div>
+            <p class="dl-sub">专为 M1 / M2 / M3 / M4 芯片原生编译，轻量无冗余内核，拖入“应用程序”文件夹即可使用。</p>
+            <div class="dl-meta">macOS 12+ (arm64) · 原生轻量化构建</div>
             <div class="dl-btns">
               <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-arm64.dmg">下载 .dmg</a>
               <a class="btn btn-ghost btn-sm" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-arm64.zip">.zip</a>
@@ -1854,7 +1854,7 @@
             </div>
             <h3>macOS · Intel</h3>
             <p class="dl-sub">面向 Intel 处理器 Mac 机型构建，同样提供标准 <code>.dmg</code> 镜像与 <code>.zip</code> 压缩包。</p>
-            <div class="dl-meta">macOS 12+ (x86_64) · DMG 约 276 MB</div>
+            <div class="dl-meta">macOS 12+ (x86_64) · 原生轻量化构建</div>
             <div class="dl-btns">
               <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-intel-x64.dmg">下载 .dmg</a>
               <a class="btn btn-ghost btn-sm" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-intel-x64.zip">.zip</a>
@@ -1867,6 +1867,9 @@
             <summary>v1.2 更新日志亮点</summary>
             <div class="panel-body">
               <ul>
+                <li><strong>极速启动与全面轻量化（画质零损）</strong>：剥离冗余内置 Chromium 并升级为 Windows 秒启目录版，体积从 233 MB 骤降至 <strong>59.9 MB</strong>，双击开窗提速 <strong>6×+</strong>；主网格与图鉴升级为 O(1) 虚拟化渲染与多核视口优先缩略图，鸟种图鉴刷新提速 <strong>20×+</strong>。</li>
+                <li><strong>独立「偏好设置」中心（<code>Ctrl+,</code>）</strong>：集中管理 <code>JPG+RAW</code> 合并、连拍堆叠开关（明确显示开启/关闭状态）、连拍时间阈值、宋韵主题、无边画廊与自动/手动更新检查。</li>
+                <li><strong>全项目表格美化与智能排序</strong>：去除表头多余外框并实现上下竖线像素对齐，所有数据表均支持点击表头按日期/数字/中文拼音自然升降序，以及鼠标自由拖拽调整列宽。</li>
                 <li><strong>自定义照片仓库与智能入仓</strong>：积木式自由组合父子目录层级（目/科/鸟种/日期/地点/标签），支持移动或复制入仓并可随时持久化撤销。</li>
                 <li><strong>相机原生连拍堆叠 &amp; JPG+RAW 成对合组</strong>：原生解析索尼 BurstUUID 等相机连拍组与毫秒时间，折叠合组、按 <code>S</code> 展开/收起、归类删片成对联动。</li>
                 <li><strong>双图同步对比选片工作室 (C)</strong>：左右联动缩放（1:1 / 200% 数毛）、平移与 <code>Shift+拖拽</code> 鸟眼微调对齐，连拍快速留片/删片。</li>
