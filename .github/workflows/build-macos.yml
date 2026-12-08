@@ -86,8 +86,6 @@ jobs:
 
       - name: Run smoke test on packaged BirdGalleryStudio.app
         shell: bash
-        env:
-          QTWEBENGINE_CHROMIUM_FLAGS: "--no-sandbox --disable-gpu"
         run: |
           ./dist/BirdGalleryStudio.app/Contents/MacOS/BirdGalleryStudio \
             --db build/smoke_mac.db \
