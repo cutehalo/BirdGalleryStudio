@@ -1343,6 +1343,53 @@
     }
 
     /* macOS tip & Changelog Accordions */
+    .upgrade-banner {
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+      margin-bottom: 20px;
+      padding: 18px 22px;
+      border-radius: var(--radius-md);
+      background: linear-gradient(135deg, rgba(255, 250, 240, 0.94), rgba(251, 241, 228, 0.88));
+      border: 1px solid rgba(186, 114, 58, 0.34);
+      box-shadow: 0 8px 24px rgba(138, 84, 42, 0.06);
+      backdrop-filter: blur(10px);
+    }
+
+    .upgrade-banner-badge {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      margin-top: 1px;
+      border-radius: 999px;
+      background: rgba(186, 92, 46, 0.14);
+      color: #a64d24;
+      font-weight: 700;
+      font-size: 14px;
+    }
+
+    .upgrade-banner-body {
+      flex: 1;
+      font-size: 13.5px;
+      line-height: 1.72;
+      color: var(--ink-soft);
+    }
+
+    .upgrade-banner-body strong {
+      color: #7c3518;
+    }
+
+    .upgrade-banner-title {
+      font-family: var(--font-serif);
+      font-size: 15.5px;
+      font-weight: 600;
+      color: #7c3518;
+      margin-bottom: 4px;
+    }
+
     .info-panels {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -1839,7 +1886,7 @@
             </div>
             <h3>macOS · Apple Silicon</h3>
             <p class="dl-sub">专为 M1 / M2 / M3 / M4 芯片原生编译，轻量无冗余内核，拖入“应用程序”文件夹即可使用。</p>
-            <div class="dl-meta">macOS 12+ (arm64) · 原生轻量化构建</div>
+            <div class="dl-meta">macOS 12+ (arm64) · 约 65 MB 原生轻量构建</div>
             <div class="dl-btns">
               <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-arm64.dmg">下载 .dmg</a>
               <a class="btn btn-ghost btn-sm" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-arm64.zip">.zip</a>
@@ -1854,11 +1901,23 @@
             </div>
             <h3>macOS · Intel</h3>
             <p class="dl-sub">面向 Intel 处理器 Mac 机型构建，同样提供标准 <code>.dmg</code> 镜像与 <code>.zip</code> 压缩包。</p>
-            <div class="dl-meta">macOS 12+ (x86_64) · 原生轻量化构建</div>
+            <div class="dl-meta">macOS 12+ (x86_64) · 约 76 MB 原生轻量构建</div>
             <div class="dl-btns">
               <a class="btn btn-primary" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-intel-x64.dmg">下载 .dmg</a>
               <a class="btn btn-ghost btn-sm" href="https://github.com/cutehalo/BirdGalleryStudio/releases/download/v1.2/BirdGalleryStudio-v1.2-macos-intel-x64.zip">.zip</a>
             </div>
+          </div>
+        </div>
+
+        <div class="upgrade-banner reveal" role="note" aria-label="Windows 旧版本升级提示">
+          <div class="upgrade-banner-badge" aria-hidden="true">!</div>
+          <div class="upgrade-banner-body">
+            <div class="upgrade-banner-title">从 v1.0 / v1.1 升级的 Windows 用户请注意</div>
+            <p>
+              <code>v1.2</code> 为实现 <strong>6× 启动提速</strong> 与 <strong>74% 体积瘦身</strong>，已升级为包含 <code>BirdGalleryStudio.exe</code> 与 <code>_internal/</code> 的便携目录结构。
+              请直接下载上方最新 <code>.zip</code> 并<strong>完整解压到新文件夹</strong>，再将旧目录中的 <code>bird_gallery.db</code> 与 <code>.bird_gallery_cache</code> 移入即可（切勿仅在 v1.0/v1.1 软件内点击热更新，否则因缺少 <code>_internal/</code> 会提示 <em>Failed to load Python DLL</em>）。
+              从 <code>v1.2</code> 起，软件内一键自动更新已完整支持新目录结构，后续升级 <code>v1.3+</code> 可直接无缝完成。
+            </p>
           </div>
         </div>
 
@@ -1868,8 +1927,8 @@
             <div class="panel-body">
               <ul>
                 <li><strong>极速启动与全面轻量化（画质零损）</strong>：剥离冗余内置 Chromium 并升级为 Windows 秒启目录版，体积从 233 MB 骤降至 <strong>59.9 MB</strong>，双击开窗提速 <strong>6×+</strong>；主网格与图鉴升级为 O(1) 虚拟化渲染与多核视口优先缩略图，鸟种图鉴刷新提速 <strong>20×+</strong>。</li>
-                <li><strong>独立「偏好设置」中心（<code>Ctrl+,</code>）</strong>：集中管理 <code>JPG+RAW</code> 合并、连拍堆叠开关（明确显示开启/关闭状态）、连拍时间阈值、宋韵主题、无边画廊与自动/手动更新检查。</li>
-                <li><strong>全项目表格美化与智能排序</strong>：去除表头多余外框并实现上下竖线像素对齐，所有数据表均支持点击表头按日期/数字/中文拼音自然升降序，以及鼠标自由拖拽调整列宽。</li>
+                <li><strong>独立「偏好设置」中心（<code>Ctrl+,</code>）与「UI 控件设计工坊」</strong>：集中管理 <code>JPG+RAW</code> 合并、连拍堆叠开关、连拍时间阈值、宋韵主题、无边画廊与自动更新；内置 <strong>Softo 柔浮岛控件体系</strong> 与可视化设计工坊，支持逐部件调圆角/密度/浮面胶囊并一键应用到本体。</li>
+                <li><strong>全项目表格美化与图鉴封面自愈</strong>：去除表头多余外框并实现上下竖线像素对齐，所有数据表支持日期/数字/中文拼音升降序与列宽拖拽；图鉴封面与缩略图支持便携目录迁移自动自愈、EXIF 自动旋转与 RAW 兜底解码。</li>
                 <li><strong>自定义照片仓库与智能入仓</strong>：积木式自由组合父子目录层级（目/科/鸟种/日期/地点/标签），支持移动或复制入仓并可随时持久化撤销。</li>
                 <li><strong>相机原生连拍堆叠 &amp; JPG+RAW 成对合组</strong>：原生解析索尼 BurstUUID 等相机连拍组与毫秒时间，折叠合组、按 <code>S</code> 展开/收起、归类删片成对联动。</li>
                 <li><strong>双图同步对比选片工作室 (C)</strong>：左右联动缩放（1:1 / 200% 数毛）、平移与 <code>Shift+拖拽</code> 鸟眼微调对齐，连拍快速留片/删片。</li>
