@@ -66,6 +66,8 @@ jobs:
           if ($tests -le 0 -or $failures -gt 0 -or $errors -gt 0) {
             exit 1
           }
+          # Clear any PySide6 offscreen teardown exit code once JUnit confirms 100% test pass
+          exit 0
 
       - name: Build BirdGalleryStudio (Windows --onedir)
         shell: pwsh
