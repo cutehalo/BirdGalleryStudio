@@ -1,0 +1,672 @@
+"""Lightroom-style Loupe single-image full-resolution HiDPI zoom/pan preview widget."""
+
+from __future__ import annotations
+
+import os
+from collections import OrderedDict
+from pathlib import Path
+
+from PySide6.QtCore import QPointF, QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
+from PySide6.QtWidgets import (
+    QGraphicsPixmapItem,
+    QGraphicsRectItem,
+    QGraphicsScene,
+    QGraphicsView,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from bird_gallery.gui.icons import get_svg_icon
+from bird_gallery.gui.theme import get_active_theme
+from bird_gallery.gui.workers import HighResPreviewWorker, WorkerTracker
+from bird_gallery.image_io import is_raw_file
+from bird_gallery.models import PhotoRecord
+
+
+class _LoupeSideNavZone(QWidget):
+    """Windows Photos-style transparent edge hit-zone that reveals a 10x20px arrow badge on hover."""
+
+    clicked = Signal()
+
+    _ZONE_WIDTH = 68
+    _BADGE_W = 10.0
+    _BADGE_H = 20.0
+
+    def __init__(self, direction: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._direction = direction  # "prev" | "next"
+        self._hovered = False
+        self._pressed = False
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("上一张照片 (←)" if direction == "prev" else "下一张照片 (→)")
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
+            self._pressed = False
+            self.update()
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        # Let scroll-wheel zoom pass straight through to the underlying canvas
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.wheelEvent(event)
+            return
+        super().wheelEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if not self._hovered:
+            return
+        tok = get_active_theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        bx = 12.0 if self._direction == "prev" else float(self.width()) - 12.0 - self._BADGE_W
+        by = (float(self.height()) - self._BADGE_H) / 2.0
+        badge_rect = QRectF(bx, by, self._BADGE_W, self._BADGE_H)
+
+        if tok.is_dark:
+            bg = QColor(24, 30, 40, 225 if self._pressed else 190)
+            border = QColor(255, 255, 255, 70 if self._pressed else 48)
+            arrow_col = QColor("#FFFFFF")
+        else:
+            bg = QColor(255, 255, 255, 240 if self._pressed else 215)
+            border = QColor(24, 37, 32, 68 if self._pressed else 48)
+            arrow_col = QColor(tok.text_primary)
+
+        path = QPainterPath()
+        path.addRoundedRect(badge_rect, 4.5, 4.5)
+        painter.fillPath(path, bg)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawPath(path)
+
+        # Crisp centered chevron inside the 10x20 badge
+        cx = badge_rect.center().x()
+        cy = badge_rect.center().y()
+        pen = QPen(arrow_col, 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if self._direction == "prev":
+            painter.drawPolyline([QPointF(cx + 1.8, cy - 3.6), QPointF(cx - 1.8, cy), QPointF(cx + 1.8, cy + 3.6)])
+        else:
+            painter.drawPolyline([QPointF(cx - 1.8, cy - 3.6), QPointF(cx + 1.8, cy), QPointF(cx - 1.8, cy + 3.6)])
+
+
+class _ImageGraphicsView(QGraphicsView):
+    """HiDPI-aware Loupe canvas with area-averaged fit-to-window and true 1:1 physical pixel zoom."""
+
+    zoom_changed = Signal(float)
+    crop_region_changed = Signal(object)   # tuple[float, float, float, float] | None (normalized 0..1)
+    crop_region_finished = Signal(object)  # tuple[float, float, float, float] emitted on mouse release
+    prev_zone_clicked = Signal()
+    next_zone_clicked = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self._pixmap_item = QGraphicsPixmapItem()
+        self._pixmap_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self._scene.addItem(self._pixmap_item)
+
+        self._crop_rect_item = QGraphicsRectItem()
+        self._crop_rect_item.setZValue(20.0)
+        self._crop_rect_item.setVisible(False)
+        self._scene.addItem(self._crop_rect_item)
+        self._refresh_crop_overlay_style()
+
+        self._crop_mode = False
+        self._crop_dragging = False
+        self._crop_origin_norm: tuple[float, float] | None = None
+        self._crop_box_norm: tuple[float, float, float, float] | None = None
+
+        self.setBackgroundBrush(QBrush(QColor(get_active_theme().loupe_stage_bg)))
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setFrameShape(QGraphicsView.Shape.NoFrame)
+
+        self._fit_mode = True
+        self._zoom_factor = 1.0  # Relative to true 1:1 physical pixels
+        self._full_qimage: QImage | None = None
+        self._full_pixmap: QPixmap | None = None
+        self._using_fit_pixmap = False
+
+        self._resize_sharpen_timer = QTimer(self)
+        self._resize_sharpen_timer.setSingleShot(True)
+        self._resize_sharpen_timer.timeout.connect(self._render_crisp_fit_pixmap)
+
+        # Windows Photos-style transparent left/right hover navigation zones
+        self.prev_nav_zone = _LoupeSideNavZone("prev", self)
+        self.next_nav_zone = _LoupeSideNavZone("next", self)
+        self.prev_nav_zone.clicked.connect(self.prev_zone_clicked.emit)
+        self.next_nav_zone.clicked.connect(self.next_zone_clicked.emit)
+        self._reposition_side_nav_zones()
+
+    def _reposition_side_nav_zones(self) -> None:
+        vp_rect = self.viewport().geometry()
+        zw = min(_LoupeSideNavZone._ZONE_WIDTH, max(28, vp_rect.width() // 6))
+        zh = max(40, vp_rect.height())
+        self.prev_nav_zone.setGeometry(vp_rect.left(), vp_rect.top(), zw, zh)
+        self.next_nav_zone.setGeometry(max(vp_rect.left(), vp_rect.right() - zw + 1), vp_rect.top(), zw, zh)
+        self.prev_nav_zone.raise_()
+        self.next_nav_zone.raise_()
+
+    def _dpr(self) -> float:
+        return max(1.0, float(self.devicePixelRatioF() or 1.0))
+
+    def _refresh_crop_overlay_style(self) -> None:
+        tok = get_active_theme()
+        accent = QColor(tok.selection_ring or tok.primary)
+        pen = QPen(accent, 2.0)
+        pen.setCosmetic(True)
+        fill = QColor(accent)
+        fill.setAlpha(38)
+        self._crop_rect_item.setPen(pen)
+        self._crop_rect_item.setBrush(QBrush(fill))
+
+    def _image_scene_rect(self) -> QRectF:
+        return self._pixmap_item.boundingRect()
+
+    def _sync_crop_rect_overlay(self) -> None:
+        bounds = self._image_scene_rect()
+        if self._crop_box_norm is None or bounds.width() <= 0 or bounds.height() <= 0:
+            self._crop_rect_item.setVisible(False)
+            return
+        nx1, ny1, nx2, ny2 = self._crop_box_norm
+        rx1 = bounds.left() + min(nx1, nx2) * bounds.width()
+        ry1 = bounds.top() + min(ny1, ny2) * bounds.height()
+        rx2 = bounds.left() + max(nx1, nx2) * bounds.width()
+        ry2 = bounds.top() + max(ny1, ny2) * bounds.height()
+        self._crop_rect_item.setRect(QRectF(rx1, ry1, max(1.0, rx2 - rx1), max(1.0, ry2 - ry1)))
+        self._crop_rect_item.setVisible(True)
+
+    def set_crop_mode(self, enabled: bool) -> None:
+        self._crop_mode = bool(enabled)
+        self._crop_dragging = False
+        self._crop_origin_norm = None
+        if self._crop_mode:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            self.prev_nav_zone.setVisible(False)
+            self.next_nav_zone.setVisible(False)
+        else:
+            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+            self.viewport().unsetCursor()
+            self.prev_nav_zone.setVisible(True)
+            self.next_nav_zone.setVisible(True)
+            self._reposition_side_nav_zones()
+
+    def is_crop_mode(self) -> bool:
+        return self._crop_mode
+
+    def current_crop_box_norm(self) -> tuple[float, float, float, float] | None:
+        return self._crop_box_norm
+
+    def set_crop_box_norm(self, box: tuple[float, float, float, float] | None) -> None:
+        self._crop_box_norm = box
+        self._sync_crop_rect_overlay()
+        self.crop_region_changed.emit(self._crop_box_norm)
+
+    def clear_crop_region(self) -> None:
+        had_box = self._crop_box_norm is not None
+        self._crop_dragging = False
+        self._crop_origin_norm = None
+        self._crop_box_norm = None
+        self._crop_rect_item.setVisible(False)
+        if had_box:
+            self.crop_region_changed.emit(None)
+
+    def _scene_pos_to_norm(self, scene_pt: QPointF) -> tuple[float, float] | None:
+        bounds = self._image_scene_rect()
+        if bounds.width() <= 1.0 or bounds.height() <= 1.0:
+            return None
+        nx = max(0.0, min(1.0, (scene_pt.x() - bounds.left()) / bounds.width()))
+        ny = max(0.0, min(1.0, (scene_pt.y() - bounds.top()) / bounds.height()))
+        return (nx, ny)
+
+    def set_placeholder_pixmap(self, pixmap: QPixmap) -> None:
+        """Show a quick low-res thumbnail placeholder while full-res decodes in background."""
+        self._full_qimage = None
+        self._full_pixmap = None
+        self._using_fit_pixmap = False
+        self._pixmap_item.setPixmap(pixmap)
+        self._scene.setSceneRect(QRectF(pixmap.rect()))
+        self._fit_mode = True
+        self.resetTransform()
+        self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
+        self._zoom_factor = self.transform().m11()
+        self.zoom_changed.emit(self._zoom_factor)
+
+    def set_full_image(self, qimg: QImage) -> None:
+        """Display a full-resolution QImage with HiDPI physical-pixel alignment."""
+        if qimg.isNull():
+            return
+        self._full_qimage = qimg
+        self._full_pixmap = None  # Built lazily when zooming / entering 1:1
+        if self._fit_mode:
+            self._render_crisp_fit_pixmap()
+        else:
+            self._ensure_full_pixmap_active()
+            self.zoom_100()
+
+    def _ensure_full_pixmap_active(self) -> bool:
+        if self._full_qimage is None or self._full_qimage.isNull():
+            return not self._pixmap_item.pixmap().isNull()
+        dpr = self._dpr()
+        if self._full_pixmap is None:
+            pix = QPixmap.fromImage(self._full_qimage)
+            pix.setDevicePixelRatio(dpr)
+            self._full_pixmap = pix
+        if self._using_fit_pixmap or self._pixmap_item.pixmap().cacheKey() != self._full_pixmap.cacheKey():
+            self._pixmap_item.setPixmap(self._full_pixmap)
+            logical_w = self._full_qimage.width() / dpr
+            logical_h = self._full_qimage.height() / dpr
+            self._scene.setSceneRect(QRectF(0.0, 0.0, logical_w, logical_h))
+            self._using_fit_pixmap = False
+            self._sync_crop_rect_overlay()
+        return True
+
+    def _render_crisp_fit_pixmap(self) -> None:
+        """Downscale full QImage once with Qt SmoothTransformation to exact physical viewport pixels."""
+        if not self._fit_mode or self._full_qimage is None or self._full_qimage.isNull():
+            return
+        vp = self.viewport().size()
+        if vp.width() < 16 or vp.height() < 16:
+            self._ensure_full_pixmap_active()
+            self.resetTransform()
+            self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
+            return
+
+        dpr = self._dpr()
+        phys_w = max(1, int(round(vp.width() * dpr)))
+        phys_h = max(1, int(round(vp.height() * dpr)))
+        orig_w = self._full_qimage.width()
+        orig_h = self._full_qimage.height()
+
+        if orig_w > phys_w or orig_h > phys_h:
+            scaled_qimg = self._full_qimage.scaled(
+                phys_w,
+                phys_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            fit_pix = QPixmap.fromImage(scaled_qimg)
+            fit_pix.setDevicePixelRatio(dpr)
+            self._pixmap_item.setPixmap(fit_pix)
+            self._scene.setSceneRect(QRectF(0.0, 0.0, scaled_qimg.width() / dpr, scaled_qimg.height() / dpr))
+            self._using_fit_pixmap = True
+            self._sync_crop_rect_overlay()
+            self.resetTransform()
+            self._zoom_factor = scaled_qimg.width() / float(orig_w)
+            self.zoom_changed.emit(self._zoom_factor)
+        else:
+            # Image is smaller than viewport: show crisp 1:1 physical pixels centered
+            self._ensure_full_pixmap_active()
+            self.resetTransform()
+            self._zoom_factor = 1.0
+            self.zoom_changed.emit(self._zoom_factor)
+
+    def fit_to_window(self) -> None:
+        if self._full_qimage is not None and not self._full_qimage.isNull():
+            self._fit_mode = True
+            self._render_crisp_fit_pixmap()
+            return
+        pix = self._pixmap_item.pixmap()
+        if pix.isNull():
+            return
+        self._fit_mode = True
+        self.resetTransform()
+        self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
+        self._zoom_factor = self.transform().m11()
+        self.zoom_changed.emit(self._zoom_factor)
+
+    def zoom_100(self) -> None:
+        """True 1:1 physical pixel zoom (1 image pixel == 1 monitor pixel even on 125%-200% HiDPI)."""
+        if not self._ensure_full_pixmap_active():
+            return
+        self._fit_mode = False
+        self.resetTransform()
+        self._zoom_factor = 1.0
+        self.zoom_changed.emit(self._zoom_factor)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._pixmap_item.pixmap().isNull():
+            return
+        if self._using_fit_pixmap and self._full_qimage is not None:
+            # Seamlessly swap to full-resolution pixmap at the current fit zoom factor before scaling
+            cur_ratio = self._zoom_factor
+            self._ensure_full_pixmap_active()
+            self.resetTransform()
+            self.scale(cur_ratio, cur_ratio)
+        self._fit_mode = False
+        delta = event.angleDelta().y()
+        factor = 1.18 if delta > 0 else (1.0 / 1.18)
+        next_zoom = self._zoom_factor * factor
+        if 0.08 <= next_zoom <= 10.0:
+            self.scale(factor, factor)
+            self._zoom_factor = next_zoom
+            self.zoom_changed.emit(self._zoom_factor)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._crop_mode and event.button() == Qt.MouseButton.LeftButton and not self._pixmap_item.pixmap().isNull():
+            pt = self.mapToScene(event.position().toPoint())
+            norm = self._scene_pos_to_norm(pt)
+            if norm is not None:
+                self._crop_dragging = True
+                self._crop_origin_norm = norm
+                self._crop_box_norm = (norm[0], norm[1], norm[0], norm[1])
+                self._sync_crop_rect_overlay()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._crop_mode and self._crop_dragging and self._crop_origin_norm is not None:
+            pt = self.mapToScene(event.position().toPoint())
+            norm = self._scene_pos_to_norm(pt)
+            if norm is not None:
+                ox, oy = self._crop_origin_norm
+                self._crop_box_norm = (min(ox, norm[0]), min(oy, norm[1]), max(ox, norm[0]), max(oy, norm[1]))
+                self._sync_crop_rect_overlay()
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._crop_mode and self._crop_dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._crop_dragging = False
+            box = self._crop_box_norm
+            if box is not None and (box[2] - box[0]) >= 0.015 and (box[3] - box[1]) >= 0.015:
+                self._sync_crop_rect_overlay()
+                self.crop_region_changed.emit(box)
+                self.crop_region_finished.emit(box)
+            else:
+                # Tiny accidental click -> clear incomplete box
+                self._crop_box_norm = None
+                self._crop_rect_item.setVisible(False)
+                self.crop_region_changed.emit(None)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self._crop_mode:
+            event.accept()
+            return
+        if self._fit_mode:
+            self.zoom_100()
+        else:
+            self.fit_to_window()
+        super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._reposition_side_nav_zones()
+        if self._fit_mode and not self._pixmap_item.pixmap().isNull():
+            self.resetTransform()
+            self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
+            if self._full_qimage is not None and not self._full_qimage.isNull():
+                self._resize_sharpen_timer.start(60)
+
+
+class _ElidedTopLabel(QLabel):
+    """Single-line eliding label for Loupe top bar so long filenames never squeeze action buttons."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._full_text = text
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full_text = text
+        super().setText(text)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideMiddle, max(0, self.width()))
+        self.style().drawItemText(
+            painter,
+            self.rect(),
+            int(self.alignment() | Qt.AlignmentFlag.AlignVCenter),
+            self.palette(),
+            self.isEnabled(),
+            elided,
+            self.foregroundRole(),
+        )
+
+
+class LoupePreviewWidget(QWidget):
+    """Single-photo full-resolution HiDPI preview with zoom controls and LRU cache."""
+
+    prev_requested = Signal()
+    next_requested = Signal()
+    back_to_grid_requested = Signal()
+    edit_tags_requested = Signal()
+    ai_crop_region_changed = Signal(object)
+    ai_crop_region_finished = Signal(object)
+
+    _MAX_RAM_CACHE = 3
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._tracker = WorkerTracker(self)
+        self._active_worker: HighResPreviewWorker | None = None
+        self._request_id = 0
+        self._current_path: str = ""
+        self._base_info_text: str = ""
+        self._full_res_cache: OrderedDict[str, QImage] = OrderedDict()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        top_bar = QWidget()
+        top_bar.setObjectName("LoupeTopBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(12, 7, 12, 7)
+        top_layout.setSpacing(6)
+
+        self.btn_back = QPushButton("返回网格  G")
+        self.btn_back.setObjectName("SubtleActionBtn")
+        self.btn_back.setIconSize(QSize(14, 14))
+        self.btn_back.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_back.clicked.connect(self.back_to_grid_requested.emit)
+        top_layout.addWidget(self.btn_back)
+
+        self.lbl_info = _ElidedTopLabel("")
+        self.lbl_info.setObjectName("LoupeInfoLabel")
+        top_layout.addWidget(self.lbl_info, 1)
+
+        self.lbl_res_badge = QLabel("")
+        self.lbl_res_badge.setObjectName("MutedHintLabel")
+        self.lbl_res_badge.setVisible(False)
+        top_layout.addWidget(self.lbl_res_badge)
+
+        self.btn_edit_tags = QPushButton("特征标签")
+        self.btn_edit_tags.setObjectName("SubtleActionBtn")
+        self.btn_edit_tags.setIconSize(QSize(14, 14))
+        self.btn_edit_tags.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_edit_tags.setToolTip("打开多选弹窗为当前照片设置鸟类特征标签（行为 / 羽态 / 氛围 / 自定义）")
+        self.btn_edit_tags.clicked.connect(self.edit_tags_requested.emit)
+        top_layout.addWidget(self.btn_edit_tags)
+
+        self.lbl_zoom = QLabel("100%")
+        self.lbl_zoom.setObjectName("LoupeZoomBadge")
+        self.lbl_zoom.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        top_layout.addWidget(self.lbl_zoom)
+
+        self.btn_fit = QPushButton("适应窗口")
+        self.btn_100 = QPushButton("1:1 原尺寸")
+        for b in (self.btn_fit, self.btn_100):
+            b.setObjectName("SubtleActionBtn")
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            top_layout.addWidget(b)
+
+        layout.addWidget(top_bar)
+
+        self.canvas = _ImageGraphicsView()
+        self.canvas.zoom_changed.connect(self._on_zoom_changed)
+        self.canvas.crop_region_changed.connect(self.ai_crop_region_changed.emit)
+        self.canvas.crop_region_finished.connect(self.ai_crop_region_finished.emit)
+        self.canvas.prev_zone_clicked.connect(self.prev_requested.emit)
+        self.canvas.next_zone_clicked.connect(self.next_requested.emit)
+        layout.addWidget(self.canvas, 1)
+
+        self.btn_fit.clicked.connect(self.canvas.fit_to_window)
+        self.btn_100.clicked.connect(self.canvas.zoom_100)
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        tok = get_active_theme()
+        self.canvas.setBackgroundBrush(QBrush(QColor(tok.loupe_stage_bg)))
+        self.canvas._refresh_crop_overlay_style()
+        self.canvas.prev_nav_zone.update()
+        self.canvas.next_nav_zone.update()
+        self.btn_back.setIcon(get_svg_icon("back", color=tok.text_primary, size=14))
+        self.btn_edit_tags.setIcon(get_svg_icon("tag", color=tok.text_primary, size=14))
+
+    def set_ai_crop_mode(self, enabled: bool) -> None:
+        self.canvas.set_crop_mode(enabled)
+
+    def clear_ai_crop_region(self) -> None:
+        self.canvas.clear_crop_region()
+
+    def current_ai_crop_region(self) -> tuple[float, float, float, float] | None:
+        return self.canvas.current_crop_box_norm()
+
+    def current_file_path(self) -> str:
+        return self._current_path
+
+    def _on_zoom_changed(self, factor: float) -> None:
+        self.lbl_zoom.setText(f"{factor * 100:.0f}%")
+
+    def display_photo_record(self, photo: PhotoRecord) -> None:
+        self._base_info_text = photo.file_name
+        self.lbl_info.setText(self._base_info_text)
+        self.lbl_info.setToolTip(photo.file_name)
+        self.display_file_path(Path(photo.file_path), fallback_thumb=photo.thumbnail_path)
+
+    def display_file_path(
+        self,
+        path: Path,
+        *,
+        fallback_thumb: str | None = None,
+    ) -> None:
+        self._request_id += 1
+        req_id = self._request_id
+        prev_path = self._current_path
+        self._current_path = str(path)
+        if prev_path != self._current_path:
+            self.canvas.clear_crop_region()
+
+        if self._active_worker is not None:
+            self._active_worker.cancel()
+
+        if not os.path.exists(self._current_path):
+            self.lbl_info.setText(f"原文件不存在: {path.name}")
+            self.lbl_res_badge.clear()
+            self.lbl_res_badge.setVisible(False)
+            return
+
+        # Fast path: check LRU RAM cache first (0ms when flipping back and forth!)
+        if self._current_path in self._full_res_cache:
+            cached_qimg = self._full_res_cache[self._current_path]
+            self._full_res_cache.move_to_end(self._current_path)
+            self._apply_loaded_image(cached_qimg)
+            return
+
+        # Instant placeholder from cached thumbnail while full-res loads off-thread
+        if fallback_thumb and os.path.exists(fallback_thumb):
+            try:
+                if os.path.getsize(fallback_thumb) < 1_500_000:
+                    quick_pix = QPixmap(fallback_thumb)
+                    if not quick_pix.isNull():
+                        self.canvas.set_placeholder_pixmap(quick_pix)
+            except OSError:
+                pass
+
+        self.lbl_res_badge.setText("加载中...")
+        self.lbl_res_badge.setVisible(True)
+
+        worker = HighResPreviewWorker(req_id, path, max_edge=None, full_raw=False)
+        worker.image_loaded.connect(self._on_high_res_loaded)
+        worker.load_failed.connect(self._on_load_failed)
+        self._active_worker = worker
+        self._tracker.start(worker)
+
+    def release_file_handles(self, paths: set[str] | None = None) -> None:
+        """Cancel and wait for active image-reader worker threads so OS file handles are released before deletion."""
+        if self._active_worker is not None:
+            self._active_worker.cancel()
+        for w in list(self._tracker._active):
+            if hasattr(w, "cancel"):
+                w.cancel()
+            w.wait(1000)
+        if paths:
+            for key in [k for k in self._full_res_cache if k in paths]:
+                self._full_res_cache.pop(key, None)
+
+    def _apply_loaded_image(self, qimg: QImage) -> None:
+        self.canvas.set_full_image(qimg)
+        self.lbl_res_badge.clear()
+        self.lbl_res_badge.setVisible(False)
+
+    def _on_high_res_loaded(
+        self,
+        req_id: int,
+        file_path: str,
+        qimg: QImage,
+        _w: int,
+        _h: int,
+        _is_full_raw: bool,
+    ) -> None:
+        if req_id != self._request_id or file_path != self._current_path:
+            return
+        self._full_res_cache[file_path] = qimg
+        self._full_res_cache.move_to_end(file_path)
+        while len(self._full_res_cache) > self._MAX_RAM_CACHE:
+            self._full_res_cache.popitem(last=False)
+        self._apply_loaded_image(qimg)
+
+    def _on_load_failed(self, req_id: int, file_path: str, err: str) -> None:
+        if req_id == self._request_id and file_path == self._current_path:
+            self.lbl_res_badge.clear()
+            self.lbl_res_badge.setVisible(False)
+            self.lbl_info.setText(f"加载预览失败: {err}")

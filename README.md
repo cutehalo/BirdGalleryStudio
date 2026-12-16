@@ -1,7 +1,7 @@
 # 鸟羽集 · Bird Gallery Studio
 
 > **面向观鸟人、生态摄影师与自然记录者的桌面影像工作台 & 个人生涯鸟种图鉴引擎**  
-> **支持平台**：Windows 10 / 11 (`x64`) · macOS Apple Silicon (`M1 / M2 / M3 / M4`) · macOS Intel (`x86_64`)  
+> **支持平台**：Windows 10 / 11 (`x64`) · macOS Apple Silicon (`M1 / M2 / M3 / M4`)  
 > **开源协议**：[GNU GPL-3.0](./LICENSE)（仅适用于本项目源代码，详见文末声明）
 
 ---
@@ -157,10 +157,8 @@ flowchart LR
 2. 双击运行 **`BirdGalleryStudio.exe`** 即可启动。
    - **便携存储机制**：默认在 `BirdGalleryStudio.exe` 同级目录自动创建本地图库数据库 `bird_gallery.db` 与缩略图缓存 `.bird_gallery_cache`（若置于系统只读目录则自动回退至 `%LOCALAPPDATA%/鸟羽集`）。
 
-### 2. macOS（Apple Silicon M 系列芯片 & Intel 芯片版）
-1. 根据您的 Mac 芯片架构选择对应包：
-   - **Apple Silicon（M1 / M2 / M3 / M4）**：下载 `BirdGalleryStudio-v1.0.0-macos-arm64.dmg`（或 `.zip`）
-   - **Intel 芯片旧款 Mac**：下载 `BirdGalleryStudio-v1.0.0-macos-intel-x64.dmg`（或 `.zip`）
+### 2. macOS（Apple Silicon M 系列芯片）
+1. 下载 **`BirdGalleryStudio-v1.2-macos-arm64.dmg`**（或 `.zip`）。
 2. 打开 `.dmg` 将 **`BirdGalleryStudio.app`** 拖入 `Applications`（应用程序）文件夹（或直接解压 `.zip` 运行）。
    - **macOS 数据目录**：数据库与缓存自动规范存储于 `~/Library/Application Support/BirdGalleryStudio/`，升级替换 `.app` 时个人图库数据永久保留。
    - **首次打开安全提示**：由于采用开源本地 `ad-hoc` 签名（未绑定商业付费 Apple 开发者证书），首次启动若系统提示“无法验证开发者”，请在 **「系统设置 → 隐私与安全性」** 底部点击 **“仍要打开”**，或在终端执行一次以下命令即可正常双击运行：
