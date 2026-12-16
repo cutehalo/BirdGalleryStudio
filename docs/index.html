@@ -1926,15 +1926,14 @@
             <summary>v1.2 更新日志亮点</summary>
             <div class="panel-body">
               <ul>
-                <li><strong>极速启动与全面轻量化（画质零损）</strong>：剥离冗余内置 Chromium 并升级为 Windows 秒启目录版，体积从 233 MB 骤降至 <strong>59.9 MB</strong>，双击开窗提速 <strong>6×+</strong>；主网格与图鉴升级为 O(1) 虚拟化渲染与多核视口优先缩略图，鸟种图鉴刷新提速 <strong>20×+</strong>。</li>
-                <li><strong>独立「偏好设置」中心（<code>Ctrl+,</code>）与「UI 控件设计工坊」</strong>：集中管理 <code>JPG+RAW</code> 合并、连拍堆叠开关、连拍时间阈值、宋韵主题、无边画廊与自动更新；内置 <strong>Softo 柔浮岛控件体系</strong> 与可视化设计工坊，支持逐部件调圆角/密度/浮面胶囊并一键应用到本体。</li>
-                <li><strong>全项目表格美化与图鉴封面自愈</strong>：去除表头多余外框并实现上下竖线像素对齐，所有数据表支持日期/数字/中文拼音升降序与列宽拖拽；图鉴封面与缩略图支持便携目录迁移自动自愈、EXIF 自动旋转与 RAW 兜底解码。</li>
-                <li><strong>自定义照片仓库与智能入仓</strong>：积木式自由组合父子目录层级（目/科/鸟种/日期/地点/标签），支持移动或复制入仓并可随时持久化撤销。</li>
-                <li><strong>相机原生连拍堆叠 &amp; JPG+RAW 成对合组</strong>：原生解析索尼 BurstUUID 等相机连拍组与毫秒时间，折叠合组、按 <code>S</code> 展开/收起、归类删片成对联动。</li>
-                <li><strong>双图同步对比选片工作室 (C)</strong>：左右联动缩放（1:1 / 200% 数毛）、平移与 <code>Shift+拖拽</code> 鸟眼微调对齐，连拍快速留片/删片。</li>
-                <li><strong>观鸟足迹地图 &amp; 宋韵年度观鸟报告</strong>：高德/卫星双图层交互足迹地图，一键生成 1080×1920 宋韵年度观鸟总结海报。</li>
-                <li><strong>宋韵博物志水印出图</strong>：4 套博物志画框、朱砂方形印章、自动拉丁学名与 EXIF 排版，支持单张与批量无损导出。</li>
-                <li><strong>精细特征标签 &amp; 画廊级 UI 升级</strong>：鸟种视图按需显示特征标签筛选与自定义管理；全新线性矢量图标、无边画廊网格、<code>Tab</code> 沉浸模式、光学 EXIF 铭牌与宋韵图鉴画册。</li>
+                <li><strong>可选离线 AI 识鸟（BirdTrace-FastViT-MA36）</strong>：安装可选模型包后在查看界面右侧呈现独立识鸟卡片，支持整图与自定义框选区域识别、全国/分省真实分布排序、概率深浅渐变描边、<strong>当日观鸟记录醒目描边覆盖</strong>与鸟种贴纸前置显示。</li>
+                <li><strong>双平台观鸟记录导出（记录中心 / eBird）</strong>：按「日期 → 观鸟点 → 鸟种」三级联动筛选并支持行内改数量，自动按平台名录转换导出<strong>中国观鸟记录中心（郑四版 .xls）</strong>与 <strong>eBird（AviList .csv，中文名首列）</strong>。</li>
+                <li><strong>1,508 种中国鸟种图鉴 · 双名录实时切换 · 地区统计地图与封面裁切</strong>：默认 AviList 显示且可在设置中一键切换 <strong>AviList / 郑四版</strong> 全局同步；新增全国→省→市地区统计钻取、交互式封面裁切选区与图鉴返回记忆位置。</li>
+                <li><strong>极速启动与全面轻量化（画质零损）</strong>：剥离冗余内置 Chromium 并升级为 Windows 秒启目录版，体积从 233 MB 骤降至 <strong>59.9 MB</strong>，双击开窗提速 <strong>6×+</strong>；主网格与图鉴采用 O(1) 虚拟化渲染与多核视口优先缩略图，批量打标全链路提速。</li>
+                <li><strong>查看与浏览交互精修</strong>：查看界面新增左右透明悬停翻页热区与底部完整文件名；磁盘浏览支持右键安全删文件夹、按需折叠箭头与当前目录高亮；连拍展开零漂移、删片保位、入仓同步移动 <code>.acr</code>/<code>.xmp</code> 附属文件。</li>
+                <li><strong>独立「偏好设置」中心（<code>Ctrl+,</code>）与「UI 控件设计工坊」</strong>：集中管理 <code>JPG+RAW</code> 合并、连拍堆叠、名录标准、AI 模型包、宋韵主题与自动更新；内置 <strong>Softo 柔浮岛控件体系</strong> 与可视化设计工坊。</li>
+                <li><strong>自定义照片仓库、连拍堆叠 &amp; 双图对比工作室 (C)</strong>：积木式自由组合仓库层级并支持持久化撤销；原生解析连拍组与 <code>JPG+RAW</code> 合组；双图联动 1:1 / 200% 数毛对比选片。</li>
+                <li><strong>观鸟足迹地图、年度海报 &amp; 宋韵博物志水印出图</strong>：高德/卫星双图层足迹地图与 1080×1920 宋韵年度观鸟海报；4 套博物志画框与朱砂印章无损导出。</li>
               </ul>
             </div>
           </details>
