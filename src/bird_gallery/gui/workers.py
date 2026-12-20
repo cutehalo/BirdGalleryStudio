@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, QThread, Qt, Signal
@@ -17,8 +17,14 @@ from bird_gallery.config import (
     EngineConfig,
 )
 from bird_gallery.db import GalleryDatabase
-from bird_gallery.image_io import extract_burst_exif, is_raw_file, load_preview_image, save_thumbnail
-from bird_gallery.models import FilterQuery, PhotoRecord, ScanSummary
+from bird_gallery.image_io import (
+    extract_burst_exif,
+    extract_exif,
+    is_raw_file,
+    load_preview_image,
+    save_thumbnail,
+)
+from bird_gallery.models import ExifMetadata, FilterQuery, PhotoRecord, ScanSummary
 from bird_gallery.taxonomy import TaxonomyMapper
 
 
@@ -539,3 +545,63 @@ class BurstMetadataBackfillWorker(QThread):
         except Exception:
             if not self._cancelled:
                 self.backfill_finished.emit(0, 0)
+
+
+class DiskBurstMetaWorker(QThread):
+    """Non-blocking header-only EXIF & MakerNote burst scanner for un-imported Disk Browser folders.
+
+    Allows burst stacking to work immediately on fresh installations / un-imported directories
+    without delaying the instant `os.scandir` folder listing.
+    """
+
+    progress_changed = Signal(int, int)  # done, total
+    meta_ready = Signal(int, str, object)  # req_id, folder_path, dict[file_path, ExifMetadata]
+
+    def __init__(self, req_id: int, folder_path: str, file_paths: list[str]) -> None:
+        super().__init__()
+        self.req_id = req_id
+        self.folder_path = folder_path
+        self.file_paths = list(file_paths)
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            total = len(self.file_paths)
+            if total == 0:
+                self.meta_ready.emit(self.req_id, self.folder_path, {})
+                return
+
+            results: dict[str, ExifMetadata] = {}
+            max_workers = max(2, min(4, os.cpu_count() or 2))
+
+            def _read_one(fpath: str) -> tuple[str, ExifMetadata]:
+                if self._cancelled:
+                    return fpath, ExifMetadata()
+                p = Path(fpath)
+                if not p.exists():
+                    return fpath, ExifMetadata()
+                return fpath, extract_exif(p, include_makernotes=True)
+
+            done = 0
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = [pool.submit(_read_one, fp) for fp in self.file_paths]
+                for fut in as_completed(futs):
+                    if self._cancelled:
+                        break
+                    try:
+                        fpath, meta = fut.result()
+                        results[fpath] = meta
+                    except Exception:
+                        pass
+                    done += 1
+                    if done % 25 == 0 or done == total:
+                        self.progress_changed.emit(done, total)
+
+            if not self._cancelled:
+                self.meta_ready.emit(self.req_id, self.folder_path, results)
+        except Exception:
+            if not self._cancelled:
+                self.meta_ready.emit(self.req_id, self.folder_path, {})

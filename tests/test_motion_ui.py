@@ -156,3 +156,48 @@ def test_motion_effects_integrated_in_main_window(tmp_path: Path) -> None:
     finally:
         win.close()
         app.processEvents()
+
+
+def test_disk_preview_unimported_folder_auto_stacks_bursts(tmp_path: Path) -> None:
+    """Fresh DB + un-imported disk folder must auto-extract EXIF & stack burst shots in Disk Browser."""
+    app = _ensure_qapp()
+    win = MainWindow(db_path=tmp_path / "fresh_disk.db", thumbnail_dir=tmp_path / "thumbs")
+    try:
+        burst_dir = tmp_path / "unimported_burst"
+        burst_dir.mkdir(parents=True, exist_ok=True)
+        for idx, subsec in enumerate(("100", "350", "620"), start=1):
+            p = burst_dir / f"DSC0900{idx}.JPG"
+            img = Image.new("RGB", (64, 48), (40 + idx * 20, 110, 140))
+            exif = img.getexif()
+            exif[0x010F] = "SONY"
+            exif[0x0110] = "ILCE-7M4"
+            exif[0x0132] = "2026:12:20 08:15:10"
+            exif_ifd = exif.get_ifd(0x8769)
+            exif_ifd[0x9003] = "2026:12:20 08:15:10"
+            exif_ifd[0x9291] = subsec
+            img.save(p, format="JPEG", exif=exif)
+
+        win.show()
+        win.set_stack_bursts_enabled(True)
+        win._on_disk_folder_preview(str(burst_dir))
+
+        # Wait cleanly for DiskFolderScanWorker + DiskBurstMetaWorker to finish
+        for _ in range(120):
+            app.processEvents()
+            scan_busy = win._active_scan_worker is not None and win._active_scan_worker.isRunning()
+            burst_busy = win._active_disk_burst_worker is not None and win._active_disk_burst_worker.isRunning()
+            if win._raw_disk_records and not scan_busy and not burst_busy:
+                if len(win._current_stacks) == 1 and win._current_stacks[0].is_burst_stack:
+                    break
+            QApplication.processEvents()
+            import time
+
+            time.sleep(0.02)
+
+        assert len(win._raw_disk_records) == 3
+        assert len(win._current_stacks) == 1
+        assert win._current_stacks[0].is_burst_stack
+        assert win._current_stacks[0].burst_count == 3
+    finally:
+        win.close()
+        app.processEvents()
