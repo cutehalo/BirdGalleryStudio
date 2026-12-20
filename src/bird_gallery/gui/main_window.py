@@ -101,13 +101,12 @@ from bird_gallery.gui.ui_style_profile import (
 )
 from bird_gallery.gui.workers import (
     BurstMetadataBackfillWorker,
-    DiskBurstMetaWorker,
     DiskFolderScanWorker,
     ImportFolderWorker,
     ThumbnailStreamWorker,
     WorkerTracker,
 )
-from bird_gallery.models import ExifMetadata, FilterQuery, PhotoRecord, ScanSummary
+from bird_gallery.models import FilterQuery, PhotoRecord, ScanSummary
 from bird_gallery.repository import PhotoRepositoryService, is_path_inside_dir
 from bird_gallery.stacking import (
     DEFAULT_BURST_GAP_MS,
@@ -315,9 +314,6 @@ class MainWindow(QMainWindow):
         self._active_thumb_worker: ThumbnailStreamWorker | None = None
         self._import_worker: ImportFolderWorker | None = None
         self._burst_backfill_worker: BurstMetadataBackfillWorker | None = None
-        self._active_disk_burst_worker: DiskBurstMetaWorker | None = None
-        self._disk_burst_req_id: int = 0
-        self._disk_exif_cache: dict[str, ExifMetadata] = {}
         self._update_check_worker: UpdateCheckWorker | None = None
         self._available_update_release: ReleaseInfo | None = None
         self._view_request_id = 0
@@ -1231,8 +1227,6 @@ class MainWindow(QMainWindow):
             self._scrub_prefetch_timer.stop()
         if getattr(self, "_scrub_worker", None) is not None:
             self._scrub_worker.cancel()
-        if getattr(self, "_active_disk_burst_worker", None) is not None:
-            self._active_disk_burst_worker.cancel()
         if hasattr(self, "_grid_flip_overlay"):
             self._grid_flip_overlay.cancel()
         if hasattr(self, "_toast"):
@@ -1597,15 +1591,10 @@ class MainWindow(QMainWindow):
         self.db.set_setting(STACK_BURST_SETTING_KEY, "1" if self._stack_bursts else "0")
         if not self._stack_bursts:
             self._expanded_burst_ids.clear()
-            if self._active_disk_burst_worker is not None:
-                self._active_disk_burst_worker.cancel()
-                self._active_disk_burst_worker = None
         else:
             self._maybe_start_burst_backfill()
         self._placeholder_cache.clear()
         self._reload_grid()
-        if self._stack_bursts and self._disk_preview_mode:
-            self._maybe_scan_disk_burst_meta()
         self._notify_toast(
             "已开启连拍照片堆叠" if self._stack_bursts else "已关闭连拍照片堆叠",
             duration_ms=1600,
@@ -3120,9 +3109,6 @@ class MainWindow(QMainWindow):
         self._view_request_id += 1
         req_id = self._view_request_id
         self._clear_burst_hover_scrub()
-        if self._active_disk_burst_worker is not None:
-            self._active_disk_burst_worker.cancel()
-            self._active_disk_burst_worker = None
         self._cancel_active_view_workers()
 
         self.grid_list.clear()
@@ -3273,78 +3259,10 @@ class MainWindow(QMainWindow):
         if req_id != self._view_request_id or not self._disk_preview_mode:
             return
         records: list[PhotoRecord] = records_obj  # type: ignore[assignment]
-        # Apply any previously cached header-only EXIF for instant 0ms burst stacking on revisit
-        for rec in records:
-            if rec.exif.taken_at is None and rec.exif.burst_group_id is None and rec.exif.burst_seq is None:
-                cached_exif = self._disk_exif_cache.get(rec.file_path)
-                if cached_exif is not None:
-                    rec.exif = cached_exif
         self._raw_disk_records = list(records)
         self._raw_disk_total_count = int(total_count)
         self.lbl_view_header.setText(f"🖴 浏览磁盘：{folder_path}（双击可放大看图，点击左侧导入可归档分类）")
         self._rebuild_disk_preview_from_cache(explicit_selected_paths=None)
-        self._maybe_scan_disk_burst_meta()
-
-    def _maybe_scan_disk_burst_meta(self) -> None:
-        """Background header-only EXIF burst scan for un-imported disk folders so burst stacking works out of the box."""
-        if not self._disk_preview_mode or not self._stack_bursts or not self._raw_disk_records:
-            return
-        missing_paths = [
-            rec.file_path
-            for rec in self._raw_disk_records
-            if (
-                rec.exif.taken_at is None
-                and rec.exif.burst_group_id is None
-                and rec.exif.burst_seq is None
-                and rec.file_path not in self._disk_exif_cache
-            )
-        ]
-        if not missing_paths:
-            return
-        if self._active_disk_burst_worker is not None:
-            self._active_disk_burst_worker.cancel()
-            self._active_disk_burst_worker = None
-        self._disk_burst_req_id += 1
-        req_id = self._disk_burst_req_id
-        folder_key = self._disk_preview_folder
-        worker = DiskBurstMetaWorker(req_id, folder_key, missing_paths)
-        worker.progress_changed.connect(
-            lambda done, tot, rid=req_id: (
-                self.lbl_status.setText(f"🎞️ 正在读取当前目录连拍信息 ({done}/{tot})…")
-                if rid == self._disk_burst_req_id and self._disk_preview_mode
-                else None
-            )
-        )
-        worker.meta_ready.connect(self._on_disk_burst_meta_ready)
-        self._active_disk_burst_worker = worker
-        self._worker_tracker.start(worker)
-
-    def _on_disk_burst_meta_ready(self, req_id: int, folder_path: str, meta_map_obj: object) -> None:
-        if req_id != self._disk_burst_req_id:
-            return
-        self._active_disk_burst_worker = None
-        meta_map: dict[str, ExifMetadata] = meta_map_obj  # type: ignore[assignment]
-        if not meta_map:
-            return
-        if len(self._disk_exif_cache) > 3000:
-            self._disk_exif_cache.clear()
-        self._disk_exif_cache.update(meta_map)
-        if not self._disk_preview_mode or self._disk_preview_folder != folder_path or not self._raw_disk_records:
-            return
-        updated = False
-        for rec in self._raw_disk_records:
-            meta = meta_map.get(rec.file_path)
-            if meta is not None and (meta.taken_at or meta.burst_group_id or meta.burst_seq is not None):
-                rec.exif = meta
-                updated = True
-        if updated and self._stack_bursts:
-            saved_y = self.grid_list.verticalScrollBar().value()
-            self._rebuild_disk_preview_from_cache(preserve_selection=True, restore_scroll_y=saved_y)
-            burst_groups = sum(1 for st in self._current_stacks if st.is_burst_stack or (st.is_expanded and st.burst_count > 1))
-            if burst_groups > 0:
-                self.lbl_status.setText(f"✓ 当前目录已自动识别并合并 {burst_groups} 组连拍")
-            else:
-                self.lbl_status.setText("✓ 当前目录连拍信息读取完成")
 
     def _on_disk_scan_failed(self, req_id: int, folder_path: str, err: str) -> None:
         if req_id != self._view_request_id:

@@ -251,7 +251,7 @@ class SettingsDialog(QDialog):
         self._add_setting_row(
             v_stack,
             "合并连拍照片堆叠",
-            "优先依据相机原生连拍组（如索尼 BurstUUID）及毫秒间隔折叠连拍卡片；按 S 展开/收起，按 C 同步对比整组。",
+            "对已导入图库的照片，优先依据相机原生连拍组（如索尼 BurstUUID）及毫秒间隔折叠连拍卡片（不拖慢浏览磁盘速度）；按 S 展开/收起，按 C 同步对比整组。",
             self.btn_stack_bursts,
         )
 
