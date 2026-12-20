@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from bird_gallery.catalog import CatalogService, FieldGuideOverview
 from bird_gallery.gui.cover_crop_dialog import CoverCropDialog
+from bird_gallery.gui.motion import RippleGridDelegate
 from bird_gallery.gui.regional_map_view import RegionalBirdStatsView
 from bird_gallery.gui.theme import apply_window_theme_chrome, get_active_theme, render_species_guide_pixmap
 from bird_gallery.models import FieldGuideSpeciesCard, FilterQuery
@@ -555,6 +556,8 @@ class FieldGuideView(QWidget):
         self.grid.setGridSize(QSize(226, 182))
         self.grid.setWordWrap(False)
         self.grid.setSpacing(6)
+        self._ripple_delegate = RippleGridDelegate(self.grid)
+        self.grid.setItemDelegate(self._ripple_delegate)
         self.grid.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._on_context_menu)
@@ -730,6 +733,8 @@ class FieldGuideView(QWidget):
         self._grid_model.set_cards(list(overview.cards))
         if saved_state is not None:
             self.restore_view_state(saved_state)
+        elif overview.cards:
+            self._ripple_delegate.trigger_ripple()
 
     def _on_item_double_clicked(self, item: object) -> None:
         species_cn = str(item.data(Qt.ItemDataRole.UserRole) or "")

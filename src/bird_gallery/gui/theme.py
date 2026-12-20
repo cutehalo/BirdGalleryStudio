@@ -2610,7 +2610,14 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
     width: 0px;
     background: transparent;
 }}
-""" + _build_ui_style_override_qss(tok, prof)
+""" + _build_ui_style_override_qss(tok, prof) + """
+/* ---- Spring Sliding Segmented Capsule (let sprung pill paint underneath checked button) ---- */
+QFrame#SegmentedCapsule[springCapsule="true"] QPushButton#SegmentBtn:checked {
+    background: transparent;
+    background-color: transparent;
+    border: 1px solid transparent;
+}
+"""
 
 
 # Backward-compatible default stylesheet constant
@@ -3175,6 +3182,9 @@ def render_photo_card_from_qimage(
     burst_badge: str = "",
     burst_collapsed: bool = False,
     burst_expanded: bool = False,
+    burst_total: int = 0,
+    scrub_index: int = -1,
+    scrub_total: int = 0,
     crop_fill: bool = False,
     placeholder_text: str = "加载中…",
 ) -> QPixmap:
@@ -3187,16 +3197,32 @@ def render_photo_card_from_qimage(
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-    top_inset = 7.0 if burst_collapsed else 2.0
+    is_scrubbing = burst_collapsed and scrub_index >= 0 and scrub_total > 1
+    is_mega_burst = burst_collapsed and max(burst_total, scrub_total) > 12
+    top_inset = (9.0 if is_mega_burst else 8.0) if burst_collapsed else 2.0
     if burst_collapsed:
-        # Subtle stacked-card peek layers behind top edge for collapsed burst stacks
-        back_col_2 = QColor(255, 255, 255, 28) if tok.is_dark else QColor(15, 23, 42, 24)
-        back_col_1 = QColor(255, 255, 255, 44) if tok.is_dark else QColor(15, 23, 42, 40)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(back_col_2)
-        painter.drawRoundedRect(QRectF(14.0, 1.0, box_size - 28.0, 7.0), 4.0, 4.0)
-        painter.setBrush(back_col_1)
-        painter.drawRoundedRect(QRectF(8.0, 4.0, box_size - 16.0, 7.0), 5.0, 5.0)
+        # Strict flush-height inset stacked ledges (100% same outer height as single photo cards)
+        border_c = QColor(tok.border_card)
+        border_c.setAlpha(150 if tok.is_dark else 185)
+        prim_c = QColor(tok.primary)
+        base_c = QColor(tok.card_bg)
+        ledges = (
+            ((3, 18.0, 2.0, 95), (2, 13.0, 4.5, 140), (1, 8.0, 7.0, 190))
+            if is_mega_burst
+            else ((2, 14.0, 2.0, 125), (1, 8.0, 5.0, 185))
+        )
+        for ledge_i, inset_x, top_y, alpha in ledges:
+            mix = 0.12 + 0.05 * ledge_i
+            lc = QColor(
+                int(base_c.red() * (1.0 - mix) + prim_c.red() * mix),
+                int(base_c.green() * (1.0 - mix) + prim_c.green() * mix),
+                int(base_c.blue() * (1.0 - mix) + prim_c.blue() * mix),
+                alpha,
+            )
+            painter.setBrush(lc)
+            painter.setPen(QPen(border_c, 1.0))
+            painter.drawRoundedRect(QRectF(inset_x, top_y, box_size - inset_x * 2.0, 10.0), 4.5, 4.5)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
 
     card_rect = QRectF(2.0, top_inset, box_size - 4.0, box_size - top_inset - 2.0)
     radius = 10.0 if tok.is_nordic else 8.0
@@ -3284,6 +3310,33 @@ def render_photo_card_from_qimage(
             grad.setColorAt(0.0, QColor(8, 11, 16, 0))
             grad.setColorAt(1.0, QColor(8, 11, 16, 195 if not tok.is_dark else 212))
             painter.fillRect(QRectF(2.0, box_size - scrim_h, box_size - 4.0, scrim_h), grad)
+        if is_scrubbing:
+            # Hover-scrub indicator: discrete segments for <=12 frames, continuous rail + amber knob for >12 frames
+            scrim_bar = QLinearGradient(0.0, card_rect.bottom() - 18.0, 0.0, card_rect.bottom())
+            scrim_bar.setColorAt(0.0, QColor(8, 11, 16, 0))
+            scrim_bar.setColorAt(1.0, QColor(8, 11, 16, 170))
+            painter.fillRect(QRectF(card_rect.left(), card_rect.bottom() - 18.0, card_rect.width(), 18.0), scrim_bar)
+            painter.setPen(Qt.PenStyle.NoPen)
+            if is_mega_burst:
+                rail_pad = 10.0
+                rail_x = card_rect.left() + rail_pad
+                rail_w = max(12.0, card_rect.width() - rail_pad * 2.0)
+                rail_y = card_rect.bottom() - 7.5
+                painter.setBrush(QColor(255, 255, 255, 95))
+                painter.drawRoundedRect(QRectF(rail_x, rail_y, rail_w, 2.8), 1.4, 1.4)
+                frac = max(0.0, min(1.0, float(scrub_index) / max(1.0, float(scrub_total - 1))))
+                painter.setBrush(QColor("#FDE68A"))
+                painter.drawRoundedRect(QRectF(rail_x, rail_y, max(3.0, rail_w * frac), 2.8), 1.4, 1.4)
+                painter.drawEllipse(QPointF(rail_x + rail_w * frac, rail_y + 1.4), 3.6, 3.6)
+            else:
+                bar_pad = 8.0
+                bar_y = card_rect.bottom() - 6.5
+                seg_gap = 2.0
+                seg_w = max(3.0, (card_rect.width() - bar_pad * 2.0 - seg_gap * (scrub_total - 1)) / scrub_total)
+                for s_i in range(scrub_total):
+                    sx = card_rect.left() + bar_pad + s_i * (seg_w + seg_gap)
+                    painter.setBrush(QColor("#FDE68A") if s_i == scrub_index else QColor(255, 255, 255, 115))
+                    painter.drawRoundedRect(QRectF(sx, bar_y, seg_w, 3.0), 1.5, 1.5)
         painter.restore()
     else:
         painter.setPen(QPen(QColor(tok.text_muted)))
@@ -3291,10 +3344,16 @@ def render_photo_card_from_qimage(
         painter.drawText(QRect(0, 0, box_size, box_size), Qt.AlignmentFlag.AlignCenter, placeholder_text)
         painter.setFont(font_badge)
 
+    painter.setBrush(Qt.BrushStyle.NoBrush)
     if burst_expanded:
         exp_col = QColor("#38BDF8") if tok.is_dark else QColor("#0284C7")
         exp_col.setAlpha(195)
         painter.setPen(QPen(exp_col, 2.0))
+        painter.drawPath(card_path)
+    elif is_scrubbing:
+        scrub_rim = QColor(tok.primary)
+        scrub_rim.setAlpha(205)
+        painter.setPen(QPen(scrub_rim, 1.5))
         painter.drawPath(card_path)
     else:
         rim_col = QColor(255, 255, 255, 20) if tok.is_dark else QColor(15, 23, 42, 26)

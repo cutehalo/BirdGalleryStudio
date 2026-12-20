@@ -42,6 +42,7 @@ from bird_gallery.birdtrace_ai import (
     is_birdtrace_installed,
 )
 from bird_gallery.catalog import CatalogService
+from bird_gallery.gui.motion import install_tactile_button_motion
 from bird_gallery.china_regions import (
     infer_province_city,
     list_cities,
@@ -186,6 +187,7 @@ class InspectorPanel(QScrollArea):
     edit_tags_requested = Signal()  # Opens multi-select bird trait tagging dialog
     ai_crop_mode_toggled = Signal(bool)  # Toggles custom box-selection mode on Loupe canvas
     ai_clear_crop_requested = Signal()   # Clears drawn box on Loupe canvas
+    lifer_unlocked = Signal(str, str)    # Emitted when a previously unlit species is lit for the first time (cn, sci)
 
     def __init__(self, catalog: CatalogService, undo_manager: UndoManager | None = None) -> None:
         super().__init__()
@@ -521,6 +523,7 @@ class InspectorPanel(QScrollArea):
         self.btn_ai_identify.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ai_identify.setToolTip("使用本地 BirdTrace-FastViT-MA36 模型离线识别当前照片（或框选区域）")
         self.btn_ai_identify.clicked.connect(self.trigger_ai_identify)
+        install_tactile_button_motion(self.btn_ai_identify, primary=True)
         ai_btn_row.addWidget(self.btn_ai_identify, 3)
 
         self.btn_ai_crop = QPushButton("框选区域")
@@ -532,6 +535,7 @@ class InspectorPanel(QScrollArea):
         self.btn_ai_crop.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ai_crop.setToolTip("开启后直接在左侧大图上拖拽框选目标小鸟，松手即自动识别该区域")
         self.btn_ai_crop.toggled.connect(self._on_ai_crop_btn_toggled)
+        install_tactile_button_motion(self.btn_ai_crop, primary=False)
         ai_btn_row.addWidget(self.btn_ai_crop, 2)
         ai_layout.addLayout(ai_btn_row)
 
@@ -1813,6 +1817,7 @@ class InspectorPanel(QScrollArea):
             explicit_from_report = True
         resolved_input = self._resolve_typed_species_input(text)
         preview_taxon = self.catalog.resolve_taxon(resolved_input)
+        was_lit = self._is_species_already_lit(preview_taxon.common_name_cn)
 
         with self.undo_manager.record(ids, f"归入鸟种「{preview_taxon.common_name_cn}」"):
             entry = self.catalog.assign_species(ids, resolved_input)
@@ -1826,6 +1831,19 @@ class InspectorPanel(QScrollArea):
         loc_suffix = f"，并自动补全观鸟点「{filled_loc}」" if filled_loc else ""
         msg = f"✓ 已归入鸟种「{entry.common_name_cn}」（{len(ids)} 张）{loc_suffix}"
         self._emit_photos_modified(msg, ids, "species_and_location" if filled_loc else "species")
+        if not was_lit:
+            disp_cn = self.catalog.taxonomy.display_name_for(entry.common_name_cn)
+            self.lifer_unlocked.emit(disp_cn, entry.scientific_name)
+
+    def _is_species_already_lit(self, common_name_cn: str) -> bool:
+        from bird_gallery.models import FilterQuery
+
+        aliases = self.catalog.taxonomy.aliases_for_cn(common_name_cn)
+        return bool(
+            self.catalog.db.query_photos(
+                FilterQuery(exact_species_cn=common_name_cn, exact_species_aliases=aliases)
+            )
+        )
 
     def _apply_quick_species(self, species_cn: str) -> None:
         self.edit_species.setText(species_cn)
@@ -1845,6 +1863,7 @@ class InspectorPanel(QScrollArea):
         if not ids:
             return
         preview_names = [self.catalog.resolve_taxon(s).common_name_cn for s in cleaned]
+        unlit_before = {cn for cn in preview_names if not self._is_species_already_lit(cn)}
         desc_names = " / ".join(preview_names[:3]) + (" 等" if len(preview_names) > 3 else "")
 
         filled_loc = ""
@@ -1864,6 +1883,13 @@ class InspectorPanel(QScrollArea):
             loc_suffix = f"，并自动补全观鸟点「{filled_loc}」" if filled_loc else ""
             msg = f"✓ 已添加共存鸟种「{names_str}」（{len(ids)} 张）{loc_suffix}"
             self._emit_photos_modified(msg, ids, "species_and_location" if filled_loc else "species")
+            newly_lit = [e for e in entries if e.common_name_cn in unlit_before]
+            if newly_lit:
+                e0 = newly_lit[0]
+                self.lifer_unlocked.emit(
+                    self.catalog.taxonomy.display_name_for(e0.common_name_cn),
+                    e0.scientific_name,
+                )
 
     def _set_exact_species_list(
         self,

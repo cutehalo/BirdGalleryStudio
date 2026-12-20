@@ -416,7 +416,6 @@ class _ImageGraphicsView(QGraphicsView):
                 self.crop_region_changed.emit(box)
                 self.crop_region_finished.emit(box)
             else:
-                # Tiny accidental click -> clear incomplete box
                 self._crop_box_norm = None
                 self._crop_rect_item.setVisible(False)
                 self.crop_region_changed.emit(None)

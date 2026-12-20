@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from bird_gallery.catalog import CatalogService
 from bird_gallery.gui.icons import get_svg_icon
+from bird_gallery.gui.motion import attach_sidebar_row_bloom, install_tactile_button_motion
 from bird_gallery.gui.stickers import StickerIconProvider
 from bird_gallery.gui.theme import get_active_theme, get_active_ui_style
 from bird_gallery.models import FilterQuery
@@ -86,6 +87,10 @@ class _ModernNavTreeDelegate(QStyledItemDelegate):
             path.addRoundedRect(row_rect, rad, rad)
             painter.fillPath(path, hov_bg)
 
+        bloom_ctrl = getattr(self.parent(), "_row_bloom_ctrl", None)
+        if bloom_ctrl is not None and is_selectable:
+            bloom_ctrl.paint_row_ink_bloom(painter, row_rect, rad, index, tok)
+
         left_x = int(row_rect.left()) + 10
         right_limit = int(row_rect.right()) - 8
 
@@ -117,11 +122,22 @@ class _ModernNavTreeDelegate(QStyledItemDelegate):
             painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, count_badge)
             right_limit = bx - 6
 
-        # Optional icon (sticker or linear SVG)
+        # Optional icon (sticker or linear SVG) with subtle spring pop on click
         if not opt.icon.isNull():
             icon_sz = min(20, max(14, int(row_rect.height()) - 8))
             iy = int(row_rect.top() + (row_rect.height() - icon_sz) / 2.0)
-            opt.icon.paint(painter, QRect(left_x, iy, icon_sz, icon_sz), Qt.AlignmentFlag.AlignCenter)
+            sc = bloom_ctrl.icon_scale_for(index) if bloom_ctrl is not None else 1.0
+            if abs(sc - 1.0) > 0.005:
+                painter.save()
+                cx = left_x + icon_sz / 2.0
+                cy = iy + icon_sz / 2.0
+                painter.translate(cx, cy)
+                painter.scale(sc, sc)
+                painter.translate(-cx, -cy)
+                opt.icon.paint(painter, QRect(left_x, iy, icon_sz, icon_sz), Qt.AlignmentFlag.AlignCenter)
+                painter.restore()
+            else:
+                opt.icon.paint(painter, QRect(left_x, iy, icon_sz, icon_sz), Qt.AlignmentFlag.AlignCenter)
             left_x += icon_sz + 6
 
         # Elided title text
@@ -239,6 +255,8 @@ class _DiskNavTreeDelegate(QStyledItemDelegate):
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         tok = get_active_theme()
+        prof = get_active_ui_style()
+        use_floating_pill = prof.nav_active_style == "floating_pill"
 
         label_text = opt.text or ""
         path_str = str(index.data(Qt.ItemDataRole.UserRole) or "")
@@ -262,33 +280,46 @@ class _DiskNavTreeDelegate(QStyledItemDelegate):
         if is_highlighted:
             path = QPainterPath()
             path.addRoundedRect(row_rect, rad, rad)
-            painter.fillPath(path, QColor(tok.primary_container))
-            painter.setPen(QPen(QColor(tok.primary_border), 1.0))
-            painter.drawPath(path)
-
-            # High-visibility left accent pill indicator for the currently opened directory
-            bar_h = max(12.0, row_rect.height() - 10.0)
-            bar_rect = QRectF(row_rect.left() + 3.5, row_rect.center().y() - bar_h / 2.0, 3.0, bar_h)
-            bar_path = QPainterPath()
-            bar_path.addRoundedRect(bar_rect, 1.5, 1.5)
-            painter.fillPath(bar_path, QColor(tok.primary))
+            if use_floating_pill:
+                painter.fillPath(path, QColor(tok.card_bg))
+                painter.setPen(QPen(QColor(tok.primary_border), 1.2))
+                painter.drawPath(path)
+            else:
+                painter.fillPath(path, QColor(tok.primary_container))
+                painter.setPen(QPen(QColor(tok.primary_border), 1.0))
+                painter.drawPath(path)
         elif is_hovered and is_selectable:
             hov_bg = QColor(255, 255, 255, 16) if tok.is_dark else QColor(15, 23, 42, 13)
             path = QPainterPath()
             path.addRoundedRect(row_rect, rad, rad)
             painter.fillPath(path, hov_bg)
 
-        left_x = int(row_rect.left()) + (12 if is_highlighted else 10)
+        bloom_ctrl = getattr(tree, "_row_bloom_ctrl", None) if tree is not None else None
+        if bloom_ctrl is not None and is_selectable:
+            bloom_ctrl.paint_row_ink_bloom(painter, row_rect, rad, index, tok)
+
+        left_x = int(row_rect.left()) + 10
         right_limit = int(row_rect.right()) - 8
 
-        # Theme-tinted 1.5px vector icon
+        # Theme-tinted 1.5px vector icon with subtle spring pop on click
         if is_selectable:
             eff_kind = "folder_open" if (icon_kind == "folder" and (is_highlighted or is_expanded)) else icon_kind
             icon_color = tok.primary if is_highlighted else tok.text_secondary
             ic = get_svg_icon(eff_kind, color=icon_color, size=15)
             icon_sz = 15
             iy = int(row_rect.top() + (row_rect.height() - icon_sz) / 2.0)
-            ic.paint(painter, QRect(left_x, iy, icon_sz, icon_sz), Qt.AlignmentFlag.AlignCenter)
+            sc = bloom_ctrl.icon_scale_for(index) if bloom_ctrl is not None else 1.0
+            if abs(sc - 1.0) > 0.005:
+                painter.save()
+                cx = left_x + icon_sz / 2.0
+                cy = iy + icon_sz / 2.0
+                painter.translate(cx, cy)
+                painter.scale(sc, sc)
+                painter.translate(-cx, -cy)
+                ic.paint(painter, QRect(left_x, iy, icon_sz, icon_sz), Qt.AlignmentFlag.AlignCenter)
+                painter.restore()
+            else:
+                ic.paint(painter, QRect(left_x, iy, icon_sz, icon_sz), Qt.AlignmentFlag.AlignCenter)
             left_x += icon_sz + 7
 
         # Crisp elided folder name
@@ -299,7 +330,7 @@ class _DiskNavTreeDelegate(QStyledItemDelegate):
         if not is_selectable:
             text_col = QColor(tok.text_muted)
         elif is_highlighted:
-            text_col = QColor(tok.on_primary_container)
+            text_col = QColor(tok.text_primary if use_floating_pill else tok.on_primary_container)
         else:
             text_col = QColor(tok.text_primary)
         painter.setPen(text_col)
@@ -332,6 +363,7 @@ class LazyDiskTreeWidget(_CleanNavTreeWidget):
         self.setUniformRowHeights(True)
         self.setAnimated(True)
         self.setItemDelegate(_DiskNavTreeDelegate(self))
+        attach_sidebar_row_bloom(self)
         self.itemClicked.connect(self._on_item_clicked)
         self.itemDoubleClicked.connect(self._on_item_double_clicked)
         if self._allow_context_delete:
@@ -603,10 +635,12 @@ class NavigatorPanel(QWidget):
         self.btn_new_album.setObjectName("SubtleActionBtn")
         self.btn_new_album.setIconSize(QSize(13, 13))
         self.btn_new_album.clicked.connect(self._create_album_dialog)
+        install_tactile_button_motion(self.btn_new_album, primary=False)
         self.btn_open_guide = QPushButton("鸟种图鉴")
         self.btn_open_guide.setObjectName("SubtleActionBtn")
         self.btn_open_guide.setIconSize(QSize(13, 13))
         self.btn_open_guide.clicked.connect(self.open_field_guide_requested.emit)
+        install_tactile_button_motion(self.btn_open_guide, primary=False)
         btn_row.addWidget(self.btn_new_album, 1)
         btn_row.addWidget(self.btn_open_guide, 1)
         cat_layout.addLayout(btn_row)
@@ -616,6 +650,7 @@ class NavigatorPanel(QWidget):
         self.tree.setIndentation(14)
         self.tree.setIconSize(QSize(20, 20))
         self.tree.setItemDelegate(_ModernNavTreeDelegate(self.tree))
+        attach_sidebar_row_bloom(self.tree)
         self.tree.itemClicked.connect(self._on_tree_item_clicked)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_tree_context_menu)
@@ -645,6 +680,7 @@ class NavigatorPanel(QWidget):
         self.btn_import_current.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_import_current.setEnabled(False)
         self.btn_import_current.clicked.connect(self._on_import_current_disk_folder)
+        install_tactile_button_motion(self.btn_import_current, primary=True)
         disk_layout.addWidget(self.btn_import_current)
 
         self.fs_tree = LazyDiskTreeWidget(self, allow_context_delete=True)

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 from bird_gallery.catalog import CatalogService
 from bird_gallery.china_regions import format_province_display_name
 from bird_gallery.gui.table_utils import SortableTableWidgetItem, configure_modern_table
+from bird_gallery.gui.motion import RippleGridDelegate
 from bird_gallery.gui.theme import get_active_theme, render_species_guide_pixmap
 from bird_gallery.models import FieldGuideSpeciesCard
 from bird_gallery.paths import resolve_best_preview_path
@@ -743,6 +744,8 @@ class RegionalBirdStatsView(QWidget):
         self.species_grid.setIconSize(QSize(170, 136))
         self.species_grid.setGridSize(QSize(184, 150))
         self.species_grid.setSpacing(5)
+        self._ripple_delegate = RippleGridDelegate(self.species_grid)
+        self.species_grid.setItemDelegate(self._ripple_delegate)
         self.species_grid.doubleClicked.connect(self._on_species_double_clicked)
         self.species_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.species_grid.customContextMenuRequested.connect(self._on_species_context_menu)
@@ -1023,6 +1026,8 @@ class RegionalBirdStatsView(QWidget):
         parts.append(f"{summary.spot_count} 处观鸟点")
         self.lbl_species_meta.setText(f"{' · '.join(parts)}（双击鸟种查看照片）")
         self._species_model.set_cards(summary.species_cards)
+        if summary.species_cards:
+            self._ripple_delegate.trigger_ripple()
 
     def _on_species_double_clicked(self, index: QModelIndex) -> None:
         if not index.isValid():

@@ -66,6 +66,12 @@ from bird_gallery.gui.icons import clear_icon_cache, get_svg_icon
 from bird_gallery.gui.inspector_panel import InspectorPanel
 from bird_gallery.gui import liquid_glass as _liquid_glass
 from bird_gallery.gui.liquid_glass import LiquidGlassBackdropFrame
+from bird_gallery.gui.motion import (
+    DynamicFloatingToast,
+    GridFlipOverlay,
+    SpringSegmentedCapsuleFrame,
+    install_tactile_button_motion,
+)
 from bird_gallery.gui.location_dialog import LocationManagerDialog
 from bird_gallery.gui.navigator_panel import FastFolderPickerDialog, NavigatorPanel
 from bird_gallery.gui.preview_canvas import LoupePreviewWidget
@@ -129,73 +135,8 @@ from bird_gallery.updater import (
 )
 
 
-class FloatingToast(LiquidGlassBackdropFrame):
-    """Non-blocking bottom-center frosted toast pill with smooth fade-in / fade-out."""
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent, variant="toast", radius=16.0)
-        self.setObjectName("FloatingToast")
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setVisible(False)
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 8, 16, 8)
-        lay.setSpacing(6)
-        self._label = QLabel("")
-        self._label.setObjectName("FloatingToastText")
-        lay.addWidget(self._label)
-
-        self._opacity = QGraphicsOpacityEffect(self)
-        self._opacity.setOpacity(0.0)
-        self.setGraphicsEffect(self._opacity)
-
-        self._anim = QPropertyAnimation(self._opacity, b"opacity", self)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.finished.connect(self._on_anim_finished)
-
-        self._hide_timer = QTimer(self)
-        self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self._fade_out)
-        self._fading_out = False
-
-    def show_message(self, text: str, duration_ms: int = 2400) -> None:
-        clean = text.strip()
-        if not clean:
-            return
-        self._fading_out = False
-        self._hide_timer.stop()
-        self._anim.stop()
-        self._label.setText(clean)
-        self.adjustSize()
-        self.reposition()
-        self.show()
-        self.raise_()
-        self._anim.setDuration(180)
-        self._anim.setStartValue(float(self._opacity.opacity()))
-        self._anim.setEndValue(1.0)
-        self._anim.start()
-        self._hide_timer.start(max(900, int(duration_ms)))
-
-    def reposition(self) -> None:
-        parent = self.parentWidget()
-        if parent is None:
-            return
-        self.adjustSize()
-        x = max(12, (parent.width() - self.width()) // 2)
-        y = max(60, parent.height() - self.height() - 28)
-        self.move(x, y)
-
-    def _fade_out(self) -> None:
-        self._fading_out = True
-        self._anim.stop()
-        self._anim.setDuration(320)
-        self._anim.setStartValue(float(self._opacity.opacity()))
-        self._anim.setEndValue(0.0)
-        self._anim.start()
-
-    def _on_anim_finished(self) -> None:
-        if self._fading_out and self._opacity.opacity() <= 0.02:
-            self.hide()
+# Dynamic Island-style morphing toast pill (spring rise-in, width morphing, breathing orb & shimmer progress)
+FloatingToast = DynamicFloatingToast
 
 
 class ImportModeChoiceDialog(QDialog):
@@ -409,7 +350,23 @@ class MainWindow(QMainWindow):
         self._card_icon_cache: dict[tuple, QIcon] = {}  # bounded rendered QIcon cache for visible rows
         self._placeholder_cache: dict[tuple, QIcon] = {}
 
+        # Performance-guarded burst stack hover-scrub state (max 16 sampled frames, 110ms prefetch debounce)
+        self._scrub_row: int = -1
+        self._scrub_stack_id: str = ""
+        self._scrub_frame_idx: int = -1       # index inside _scrub_sampled_frames (0..<=15)
+        self._scrub_real_frame: int = -1      # 0-based real frame index inside full burst (0..burst_count-1)
+        self._scrub_burst_total: int = 0
+        self._scrub_sampled_frames: list[tuple[int, PhotoRecord]] = []
+        self._scrub_worker: ThumbnailStreamWorker | None = None
+        self._scrub_prefetch_req_id: int = 0
+        self._scrub_prefetch_timer = QTimer(self)
+        self._scrub_prefetch_timer.setSingleShot(True)
+        self._scrub_prefetch_timer.setInterval(110)
+        self._scrub_prefetch_timer.timeout.connect(self._prefetch_hovered_burst_frames)
+
         self._syncing_selection = False
+        self._swallow_grid_burst_release: bool = False
+        self._swallow_filmstrip_burst_release: bool = False
 
         # Restore persisted skin ('studio' | 'material') & mode ('dark' | 'light')
         self._ui_skin, self._ui_mode = normalize_skin_mode(
@@ -446,6 +403,8 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._adjust_grid_cell_spacing()
+        if hasattr(self, "_grid_flip_overlay"):
+            self._grid_flip_overlay.cancel()
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._toast.reposition()
 
@@ -459,36 +418,66 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             return False
 
-        # 1. Grid View top-right burst badge click
-        if (
-            vp is not None
-            and watched is vp
-            and event.type() == QEvent.Type.MouseButtonPress
-            and hasattr(event, "button")
-            and event.button() == Qt.MouseButton.LeftButton
-        ):
-            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
-            item = self.grid_list.itemAt(pos)
-            if item is not None:
-                idx = item.data(Qt.ItemDataRole.UserRole)
-                if isinstance(idx, int) and 0 <= idx < len(self._current_photos):
-                    photo = self._current_photos[idx]
-                    st = self._stack_by_primary_path.get(photo.file_path)
-                    if st is None and 0 <= idx < len(self._current_stacks):
-                        st = self._current_stacks[idx]
-                    if st is not None and st.is_in_burst_group:
-                        rect = self.grid_list.visualItemRect(item)
-                        icon_x = rect.x() + max(0, (rect.width() - self._thumb_size) // 2)
-                        icon_right = icon_x + self._thumb_size
-                        icon_top = rect.y() + 4
-                        if (icon_right - 64) <= pos.x() <= (icon_right - 2) and icon_top <= pos.y() <= (icon_top + 34):
-                            self.toggle_burst_stack_expanded(st.stack_id, anchor_row=idx)
-                            return True
+        # 1. Grid View: burst badge click + hover horizontal scrub preview on collapsed burst stacks
+        if vp is not None and watched is vp:
+            ev_type = event.type()
+            if self._swallow_grid_burst_release:
+                if ev_type == QEvent.Type.MouseButtonRelease:
+                    self._swallow_grid_burst_release = False
+                    return True
+                if ev_type in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonDblClick):
+                    return True
+            if ev_type == QEvent.Type.Leave:
+                self._clear_burst_hover_scrub()
+            elif ev_type == QEvent.Type.MouseMove:
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                self._handle_grid_burst_hover_move(pos)
+            elif (
+                ev_type == QEvent.Type.Wheel
+                and self._scrub_row >= 0
+                and self._scrub_burst_total > 12
+                and (event.modifiers() & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier))
+            ):
+                dy = event.angleDelta().y() or event.angleDelta().x()
+                if dy != 0:
+                    step = 1 if dy > 0 else -1
+                    self._step_burst_hover_frame(step)
+                    return True
+            elif (
+                ev_type == QEvent.Type.MouseButtonPress
+                and hasattr(event, "button")
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                item = self.grid_list.itemAt(pos)
+                if item is not None:
+                    idx = item.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(idx, int) and 0 <= idx < len(self._current_photos):
+                        photo = self._current_photos[idx]
+                        st = self._stack_by_primary_path.get(photo.file_path)
+                        if st is None and 0 <= idx < len(self._current_stacks):
+                            st = self._current_stacks[idx]
+                        if st is not None and st.is_in_burst_group:
+                            rect = self.grid_list.visualItemRect(item)
+                            icon_x = rect.x() + max(0, (rect.width() - self._thumb_size) // 2)
+                            icon_right = icon_x + self._thumb_size
+                            icon_top = rect.y() + 4
+                            if (icon_right - 64) <= pos.x() <= (icon_right - 2) and icon_top <= pos.y() <= (icon_top + 34):
+                                self._swallow_grid_burst_release = True
+                                self._clear_burst_hover_scrub()
+                                self.toggle_burst_stack_expanded(st.stack_id, anchor_row=idx)
+                                return True
 
         # 2. Loupe bottom Filmstrip clickable burst expand/collapse pill button + hover pointer feedback
         if fvp is not None and watched is fvp:
             delegate = getattr(self, "_filmstrip_delegate", None)
             ev_type = event.type()
+            if self._swallow_filmstrip_burst_release:
+                if ev_type == QEvent.Type.MouseButtonRelease:
+                    self._swallow_filmstrip_burst_release = False
+                    return True
+                if ev_type in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonDblClick):
+                    return True
             if delegate is not None and ev_type in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
                 pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
                 item = self.filmstrip.itemAt(pos)
@@ -516,6 +505,7 @@ class MainWindow(QMainWindow):
                     if st is None and 0 <= hit_burst_idx < len(self._current_stacks):
                         st = self._current_stacks[hit_burst_idx]
                     if st is not None and st.is_in_burst_group:
+                        self._swallow_filmstrip_burst_release = True
                         self.toggle_burst_stack_expanded(
                             st.stack_id,
                             anchor_row=hit_burst_idx,
@@ -677,6 +667,7 @@ class MainWindow(QMainWindow):
         self.btn_import.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_import.setToolTip("导入照片到图库（支持选择「已整理照片入库」或「未整理照片入库」）")
         self.btn_import.clicked.connect(self._prompt_import_folder)
+        install_tactile_button_motion(self.btn_import, primary=True)
         h_layout.addWidget(self.btn_import)
 
         # Collapsible secondary toolbox menu (keeps header clean & scalable for future features)
@@ -685,6 +676,7 @@ class MainWindow(QMainWindow):
         self.btn_toolbox.setIconSize(QSize(15, 15))
         self.btn_toolbox.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toolbox.setToolTip("观鸟点管理、观鸟报告、导出与创作工具及新手引导")
+        install_tactile_button_motion(self.btn_toolbox, primary=False)
 
         self.toolbox_menu = QMenu(self.btn_toolbox)
         self.act_locations = QAction("鸟点地图与常用观鸟点", self)
@@ -768,15 +760,17 @@ class MainWindow(QMainWindow):
         self.btn_undo.setEnabled(False)
         self.btn_undo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_undo.clicked.connect(self.trigger_undo)
+        install_tactile_button_motion(self.btn_undo, primary=False)
         h_layout.addWidget(self.btn_undo)
         self.undo_manager.add_listener(self._refresh_undo_button_ui)
         self._refresh_undo_button_ui()
 
         h_layout.addStretch(1)
 
-        # Center Zone: Segmented Pill Mode Switcher
-        mode_capsule = LiquidGlassBackdropFrame(variant="capsule", radius=14.0, track_hover=True)
+        # Center Zone: Spring-Sliding Segmented Pill Mode Switcher
+        mode_capsule = SpringSegmentedCapsuleFrame(radius=14.0)
         mode_capsule.setObjectName("SegmentedCapsule")
+        mode_capsule.setProperty("springCapsule", True)
         self._mode_capsule = mode_capsule
         cap_layout = QHBoxLayout(mode_capsule)
         cap_layout.setContentsMargins(3, 3, 3, 3)
@@ -792,6 +786,7 @@ class MainWindow(QMainWindow):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             cap_layout.addWidget(b)
         self.btn_mode_grid.setChecked(True)
+        mode_capsule.bind_segment_buttons([self.btn_mode_grid, self.btn_mode_loupe, self.btn_mode_guide])
         h_layout.addWidget(mode_capsule)
 
         self.mode_group = QButtonGroup(self)
@@ -845,6 +840,7 @@ class MainWindow(QMainWindow):
         self.btn_zen_mode.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_zen_mode.setToolTip("沉浸看图模式 (Tab)：一键收起/展开左右侧栏（按 [ / ] 可分别折叠左/右侧栏）")
         self.btn_zen_mode.clicked.connect(self.toggle_zen_mode)
+        install_tactile_button_motion(self.btn_zen_mode, primary=False)
         h_layout.addWidget(self.btn_zen_mode)
 
         self.btn_theme_switch = QPushButton("玄墨")
@@ -852,6 +848,7 @@ class MainWindow(QMainWindow):
         self.btn_theme_switch.setIconSize(QSize(14, 14))
         self.btn_theme_switch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_theme_switch.clicked.connect(self.cycle_theme)
+        install_tactile_button_motion(self.btn_theme_switch, primary=False)
         h_layout.addWidget(self.btn_theme_switch)
 
         self.btn_settings = QPushButton()
@@ -861,6 +858,7 @@ class MainWindow(QMainWindow):
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.setToolTip("偏好设置 (Ctrl+,)：连拍堆叠、名录与主题外观、AI 模型与更新设置")
         self.btn_settings.clicked.connect(self.open_settings_dialog)
+        install_tactile_button_motion(self.btn_settings, primary=False)
         h_layout.addWidget(self.btn_settings)
 
         self.btn_check_update = QPushButton("立即更新")
@@ -986,6 +984,7 @@ class MainWindow(QMainWindow):
         self.grid_list.setUniformItemSizes(True)
         self.grid_list.setCursor(Qt.CursorShape.ArrowCursor)
         self.grid_list.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        self.grid_list.viewport().setMouseTracking(True)
         self._apply_grid_metrics()
         self.grid_list.itemSelectionChanged.connect(self._on_grid_selection_changed)
         self.grid_list.itemDoubleClicked.connect(lambda _item: self._switch_center_mode(1))
@@ -993,6 +992,7 @@ class MainWindow(QMainWindow):
         self.grid_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid_list.customContextMenuRequested.connect(self._on_grid_context_menu)
         self.grid_list.viewport().installEventFilter(self)
+        self._grid_flip_overlay = GridFlipOverlay(self.grid_list)
         self.grid_list.verticalScrollBar().valueChanged.connect(
             lambda _v: self._center_sub_header.schedule_bleed_refresh()
         )
@@ -1223,9 +1223,15 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if hasattr(self, "_burst_backfill_timer"):
             self._burst_backfill_timer.stop()
+        if hasattr(self, "_scrub_prefetch_timer"):
+            self._scrub_prefetch_timer.stop()
+        if getattr(self, "_scrub_worker", None) is not None:
+            self._scrub_worker.cancel()
+        if hasattr(self, "_grid_flip_overlay"):
+            self._grid_flip_overlay.cancel()
         if hasattr(self, "_toast"):
             self._toast._hide_timer.stop()
-            self._toast._anim.stop()
+            self._toast._motion_timer.stop()
         if hasattr(self, "navigator"):
             self.navigator.stop_background_workers()
         self._worker_tracker.cancel_all()
@@ -1724,6 +1730,12 @@ class MainWindow(QMainWindow):
         """Expand or collapse a single burst stack in-place without losing scroll position or target card."""
         if not stack_id:
             return
+        in_grid_view = self.center_stack.currentIndex() == 0
+        flip_before = (
+            self._grid_flip_overlay.capture_visible_snapshot(self._current_photos)
+            if (in_grid_view and hasattr(self, "_grid_flip_overlay"))
+            else {}
+        )
         saved_scroll_y = self.grid_list.verticalScrollBar().value()
         anchor_path: str | None = None
         anchor_viewport_y: int | None = None
@@ -1778,6 +1790,13 @@ class MainWindow(QMainWindow):
                 restore_scroll_y=saved_scroll_y,
                 anchor_path=anchor_path,
                 anchor_viewport_y=anchor_viewport_y,
+            )
+
+        if in_grid_view and flip_before and hasattr(self, "_grid_flip_overlay"):
+            self._grid_flip_overlay.play_reflow(
+                self._current_photos,
+                flip_before,
+                spawn_from_path=anchor_path,
             )
 
         # Keep Loupe bottom filmstrip horizontally anchored on the clicked stack card
@@ -2141,6 +2160,7 @@ class MainWindow(QMainWindow):
         burst_badge = st.burst_badge if st is not None else ""
         burst_collapsed = bool(st.is_burst_stack) if st is not None else False
         burst_expanded = bool(st.is_expanded and st.burst_count > 1) if st is not None else False
+        burst_total = int(st.burst_count) if st is not None else 0
         if qimg is None:
             pkey = (
                 self._thumb_size,
@@ -2152,6 +2172,7 @@ class MainWindow(QMainWindow):
                 burst_badge,
                 burst_collapsed,
                 burst_expanded,
+                burst_total > 12,
                 False,
             )
             cached = self._placeholder_cache.get(pkey)
@@ -2168,6 +2189,7 @@ class MainWindow(QMainWindow):
                 burst_badge=burst_badge,
                 burst_collapsed=burst_collapsed,
                 burst_expanded=burst_expanded,
+                burst_total=burst_total,
                 crop_fill=False,
                 placeholder_text="加载预览…",
             )
@@ -2186,6 +2208,7 @@ class MainWindow(QMainWindow):
             burst_badge=burst_badge,
             burst_collapsed=burst_collapsed,
             burst_expanded=burst_expanded,
+            burst_total=burst_total,
             crop_fill=False,
         )
         return QIcon(pix)
@@ -2194,23 +2217,216 @@ class MainWindow(QMainWindow):
         if self._active_thumb_worker is not None and self._active_thumb_worker.isRunning():
             self._active_thumb_worker.set_priority_range(first_row, last_row)
 
-    def _provide_virtual_card_icon(self, _row: int, photo: PhotoRecord) -> QIcon:
+    @staticmethod
+    def _sample_burst_frames(stack: PhotoStack, max_samples: int = 16) -> list[tuple[int, PhotoRecord]]:
+        """Return evenly sampled (1-based original frame index, PhotoRecord) pairs capped at max_samples."""
+        frames = [fr.primary for fr in (stack.frames or [])]
+        total = len(frames)
+        if total <= 1:
+            return []
+        if total <= max_samples:
+            return [(i + 1, f) for i, f in enumerate(frames)]
+        out: list[tuple[int, PhotoRecord]] = []
+        last = total - 1
+        for k in range(max_samples):
+            idx = int(round(k * last / (max_samples - 1)))
+            out.append((idx + 1, frames[idx]))
+        return out
+
+    def _clear_burst_hover_scrub(self) -> None:
+        self._scrub_prefetch_timer.stop()
+        if self._scrub_worker is not None:
+            self._scrub_worker.cancel()
+            self._scrub_worker = None
+        prev_row = self._scrub_row
+        if prev_row < 0 and not self._scrub_stack_id:
+            return
+        self._scrub_row = -1
+        self._scrub_stack_id = ""
+        self._scrub_frame_idx = -1
+        self._scrub_real_frame = -1
+        self._scrub_burst_total = 0
+        self._scrub_sampled_frames = []
+        if 0 <= prev_row < len(self._current_photos):
+            self._grid_model.notify_rows_icon_changed([prev_row])
+
+    def _step_burst_hover_frame(self, delta: int) -> None:
+        """Fine-step ±1 frame inside a mega burst (>12 frames) via Shift/Alt + Wheel without hijacking grid scroll."""
+        if self._scrub_row < 0 or self._scrub_burst_total <= 1 or not self._scrub_sampled_frames:
+            return
+        new_real = max(0, min(self._scrub_burst_total - 1, self._scrub_real_frame + delta))
+        if new_real == self._scrub_real_frame:
+            return
+        self._scrub_real_frame = new_real
+        n_samp = len(self._scrub_sampled_frames)
+        self._scrub_frame_idx = min(
+            n_samp - 1,
+            max(0, int(round(new_real * (n_samp - 1) / max(1, self._scrub_burst_total - 1)))),
+        )
+        if 0 <= self._scrub_row < len(self._current_photos):
+            self._grid_model.notify_rows_icon_changed([self._scrub_row])
+
+    def _handle_grid_burst_hover_move(self, pos) -> None:
+        item = self.grid_list.itemAt(pos)
+        if item is None:
+            self._clear_burst_hover_scrub()
+            return
+        row = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(row, int) or not (0 <= row < len(self._current_photos)):
+            self._clear_burst_hover_scrub()
+            return
+        photo = self._current_photos[row]
+        st = self._stack_by_primary_path.get(photo.file_path)
+        if st is None and 0 <= row < len(self._current_stacks):
+            st = self._current_stacks[row]
+        if st is None or not st.is_burst_stack or len(st.frames) < 2:
+            self._clear_burst_hover_scrub()
+            return
+
+        rect = self.grid_list.visualItemRect(item)
+        icon_x = rect.x() + max(0, (rect.width() - self._thumb_size) // 2)
+        icon_y = rect.y() + 2
+        if not (icon_x <= pos.x() <= icon_x + self._thumb_size and icon_y <= pos.y() <= icon_y + self._thumb_size + 4):
+            self._clear_burst_hover_scrub()
+            return
+
+        is_new_card = (row != self._scrub_row) or (st.stack_id != self._scrub_stack_id)
+        if is_new_card:
+            prev_row = self._scrub_row
+            self._scrub_prefetch_timer.stop()
+            if self._scrub_worker is not None:
+                self._scrub_worker.cancel()
+                self._scrub_worker = None
+            sampled = self._sample_burst_frames(st, max_samples=16)
+            if len(sampled) < 2:
+                self._clear_burst_hover_scrub()
+                return
+            self._scrub_row = row
+            self._scrub_stack_id = st.stack_id
+            self._scrub_burst_total = max(len(st.frames), int(st.burst_count))
+            self._scrub_sampled_frames = sampled
+            rel = max(0.0, min(0.9999, (pos.x() - icon_x) / max(1.0, float(self._thumb_size))))
+            self._scrub_real_frame = min(self._scrub_burst_total - 1, max(0, int(rel * self._scrub_burst_total)))
+            self._scrub_frame_idx = min(len(sampled) - 1, max(0, int(rel * len(sampled))))
+            dirty = [row]
+            if 0 <= prev_row < len(self._current_photos) and prev_row != row:
+                dirty.append(prev_row)
+            self._grid_model.notify_rows_icon_changed(dirty)
+            # 110ms hover debounce: fast mouse sweeps never spawn background decoding
+            self._scrub_prefetch_timer.start()
+            return
+
+        sampled = self._scrub_sampled_frames
+        if not sampled:
+            return
+        rel = max(0.0, min(0.9999, (pos.x() - icon_x) / max(1.0, float(self._thumb_size))))
+        total = max(len(sampled), self._scrub_burst_total)
+        new_real = min(total - 1, max(0, int(rel * total)))
+        new_idx = min(len(sampled) - 1, max(0, int(rel * len(sampled))))
+        if new_real != self._scrub_real_frame or new_idx != self._scrub_frame_idx:
+            self._scrub_real_frame = new_real
+            self._scrub_frame_idx = new_idx
+            self._grid_model.notify_rows_icon_changed([row])
+
+    def _prefetch_hovered_burst_frames(self) -> None:
+        if self._scrub_row < 0 or not self._scrub_sampled_frames:
+            return
+        avail_img_box = max(64, self._thumb_size - 8)
+        missing: list[tuple[int, str, str | None]] = []
+        for idx, (_orig_num, fp) in enumerate(self._scrub_sampled_frames):
+            if (fp.file_path, avail_img_box) not in self._qimage_cache:
+                missing.append((idx, fp.file_path, fp.thumbnail_path))
+        if not missing:
+            return
+        self._scrub_prefetch_req_id += 1
+        req_id = self._scrub_prefetch_req_id
+        worker = ThumbnailStreamWorker(
+            req_id,
+            missing,
+            box_size=avail_img_box,
+            disk_cache_dir=self.thumbnail_dir / "_disk_preview",
+            batch_size=4,
+            priority_range=(0, len(missing)),
+        )
+        worker.batch_ready.connect(self._on_scrub_prefetch_batch_ready)
+        self._scrub_worker = worker
+        self._worker_tracker.start(worker)
+
+    def _on_scrub_prefetch_batch_ready(self, req_id: int, batch: list[tuple[int, str, QImage]]) -> None:
+        if req_id != self._scrub_prefetch_req_id or self._scrub_row < 0 or not self._scrub_sampled_frames:
+            return
+        avail_img_box = max(64, self._thumb_size - 8)
+        if len(self._qimage_cache) > 2500:
+            self._qimage_cache.clear()
+            self._card_icon_cache.clear()
+        for sample_idx, resolved_thumb, qimg in batch:
+            if not (0 <= sample_idx < len(self._scrub_sampled_frames)):
+                continue
+            _orig_num, fp = self._scrub_sampled_frames[sample_idx]
+            if resolved_thumb and (not fp.thumbnail_path or not Path(fp.thumbnail_path).exists()):
+                fp.thumbnail_path = resolved_thumb
+            self._qimage_cache[(fp.file_path, avail_img_box)] = qimg
+        if 0 <= self._scrub_row < len(self._current_photos):
+            self._grid_model.notify_rows_icon_changed([self._scrub_row])
+
+    def _provide_virtual_card_icon(self, row: int, photo: PhotoRecord) -> QIcon:
         """Lazily build and cache card QIcons ONLY for rows currently visible inside Qt's viewport."""
         avail_img_box = max(64, self._thumb_size - 8)
         qimg = self._qimage_cache.get((photo.file_path, avail_img_box))
         if qimg is None:
             return self._make_card_icon(photo, None)
 
-        sp_tuple = (
-            tuple(self.taxonomy.display_name_for(s) for s in photo.all_species_cn)
+        sp_list = (
+            [self.taxonomy.display_name_for(s) for s in photo.all_species_cn]
             if photo.has_assigned_species
-            else ()
+            else []
         )
+        sp_tuple = tuple(sp_list)
         st = self._stack_by_primary_path.get(photo.file_path)
         pair_badge = st.pair_badge if st is not None else ""
         burst_badge = st.burst_badge if st is not None else ""
         burst_collapsed = bool(st.is_burst_stack) if st is not None else False
         burst_expanded = bool(st.is_expanded and st.burst_count > 1) if st is not None else False
+
+        # Live hover-scrub override for the single hovered collapsed burst stack (never bloats icon cache)
+        if (
+            burst_collapsed
+            and row == self._scrub_row
+            and self._scrub_frame_idx >= 0
+            and self._scrub_sampled_frames
+            and st is not None
+            and st.stack_id == self._scrub_stack_id
+        ):
+            s_idx = min(self._scrub_frame_idx, len(self._scrub_sampled_frames) - 1)
+            orig_num, frame_photo = self._scrub_sampled_frames[s_idx]
+            frame_qimg = self._qimage_cache.get((frame_photo.file_path, avail_img_box)) or qimg
+            total_frames = max(len(self._scrub_sampled_frames), int(st.burst_count))
+            if total_frames > 12 and self._scrub_real_frame >= 0:
+                disp_num = min(total_frames, self._scrub_real_frame + 1)
+                bar_idx = self._scrub_real_frame
+                bar_tot = total_frames
+            else:
+                disp_num = orig_num
+                bar_idx = s_idx
+                bar_tot = len(self._scrub_sampled_frames)
+            pix = render_photo_card_from_qimage(
+                frame_qimg,
+                box_size=self._thumb_size,
+                is_raw=frame_photo.is_raw,
+                species_list=sp_list,
+                rating=frame_photo.rating,
+                pick_flag=frame_photo.pick_flag,
+                pair_badge=pair_badge,
+                burst_badge=f"预览 {disp_num}/{total_frames}",
+                burst_collapsed=True,
+                burst_expanded=False,
+                burst_total=total_frames,
+                scrub_index=bar_idx,
+                scrub_total=bar_tot,
+                crop_fill=False,
+            )
+            return QIcon(pix)
+
         ckey = (
             photo.file_path,
             self._thumb_size,
@@ -2252,7 +2468,8 @@ class MainWindow(QMainWindow):
             }
             src_label = src_map.get(st.stack_source, "连拍堆叠")
             if st.is_burst_stack:
-                burst_tip = f"\n连拍堆叠: {st.burst_count} 张（{src_label} · 点击右上角或按 S 展开，按 C 对比整组）"
+                extra_tip = "，悬停左右扫图（Shift+滚轮逐帧微调）" if st.burst_count > 12 else "，悬停左右扫图"
+                burst_tip = f"\n连拍堆叠: {st.burst_count} 张（{src_label} · 点击右上角或按 S 展开{extra_tip}，按 C 对比整组）"
             else:
                 burst_tip = f"\n连拍组展开中: 第 {st.burst_index}/{st.burst_count} 张（{src_label} · 按 S 收起）"
         tag_tip = f"\n标签: {' · '.join(photo.tags)}" if photo.tags else ""
@@ -2271,6 +2488,7 @@ class MainWindow(QMainWindow):
         """O(1) virtualized grid reset + multi-core viewport-prioritized thumbnail streaming."""
         self._view_request_id += 1
         req_id = self._view_request_id
+        self._clear_burst_hover_scrub()
         self._cancel_active_view_workers()
 
         prev_ids: set[int] = set()
@@ -2597,6 +2815,12 @@ class MainWindow(QMainWindow):
             self.db.delete_photos(trashed_db_ids)
 
         if trashed_paths:
+            in_grid_view = self.center_stack.currentIndex() == 0
+            flip_before = (
+                self._grid_flip_overlay.capture_visible_snapshot(self._current_photos)
+                if (in_grid_view and hasattr(self, "_grid_flip_overlay"))
+                else {}
+            )
             # Drop cached thumbnails & card icons for deleted paths
             for k in [k for k in self._qimage_cache if k[0] in trashed_paths]:
                 self._qimage_cache.pop(k, None)
@@ -2652,6 +2876,8 @@ class MainWindow(QMainWindow):
                 self.inspector.set_selected_photos(self._get_selected_photos() or [self._current_photos[next_row]])
                 if was_loupe:
                     self.loupe_widget.display_photo_record(self._current_photos[next_row])
+                elif in_grid_view and flip_before and hasattr(self, "_grid_flip_overlay"):
+                    self._grid_flip_overlay.play_reflow(self._current_photos, flip_before)
             else:
                 self.inspector.set_selected_photos([])
                 if was_loupe:
@@ -2882,6 +3108,7 @@ class MainWindow(QMainWindow):
     def _start_async_disk_scan(self, folder: Path) -> None:
         self._view_request_id += 1
         req_id = self._view_request_id
+        self._clear_burst_hover_scrub()
         self._cancel_active_view_workers()
 
         self.grid_list.clear()

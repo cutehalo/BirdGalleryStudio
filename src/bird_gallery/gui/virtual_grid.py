@@ -429,3 +429,8 @@ class VirtualPhotoListView(QListView):
         if clear_first:
             flags = QItemSelectionModel.SelectionFlag.ClearAndSelect
         sel.select(qsel, flags)
+        if clear_first:
+            sel.setCurrentIndex(
+                self._gallery_model.index(valid[0], 0),
+                QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
