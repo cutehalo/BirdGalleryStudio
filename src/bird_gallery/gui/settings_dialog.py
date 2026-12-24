@@ -31,6 +31,17 @@ from bird_gallery.birdtrace_ai import (
     import_birdtrace_from_folder,
     uninstall_birdtrace_model,
 )
+from bird_gallery.focus_point import (
+    FOCUS_SIZE_LARGE,
+    FOCUS_SIZE_MEDIUM,
+    FOCUS_SIZE_SMALL,
+    FOCUS_STYLE_AUTO,
+    FOCUS_STYLE_CANON,
+    FOCUS_STYLE_NIKON,
+    FOCUS_STYLE_SONY,
+    normalize_focus_point_size,
+    normalize_focus_point_style,
+)
 from bird_gallery.gui.icons import get_svg_icon
 from bird_gallery.gui.theme import (
     THEME_CYCLE_ORDER,
@@ -107,6 +118,9 @@ class SettingsDialog(QDialog):
         ui_mode: str = "dark",
         ui_style_preset: str = "classic",
         taxonomy_standard: str = TAXONOMY_STANDARD_AVILIST,
+        show_focus_point: bool = False,
+        focus_point_style: str = FOCUS_STYLE_AUTO,
+        focus_point_size: str = FOCUS_SIZE_SMALL,
         auto_check_updates: bool = True,
         skipped_update_tag: str = "",
         ai_model_data_dir: Path | None = None,
@@ -116,6 +130,9 @@ class SettingsDialog(QDialog):
         on_select_theme: Callable[[str, str], None] | None = None,
         on_select_ui_style_preset: Callable[[str], None] | None = None,
         on_select_taxonomy_standard: Callable[[str], None] | None = None,
+        on_toggle_show_focus_point: Callable[[bool], None] | None = None,
+        on_select_focus_point_style: Callable[[str], None] | None = None,
+        on_select_focus_point_size: Callable[[str], None] | None = None,
         on_toggle_auto_check_updates: Callable[[bool], None] | None = None,
         on_clear_skipped_update: Callable[[], None] | None = None,
         on_update_check_result: Callable[[UpdateCheckResult], bool] | None = None,
@@ -128,6 +145,9 @@ class SettingsDialog(QDialog):
         self._on_select_theme = on_select_theme
         self._on_select_ui_style_preset = on_select_ui_style_preset
         self._on_select_taxonomy_standard = on_select_taxonomy_standard
+        self._on_toggle_show_focus_point = on_toggle_show_focus_point
+        self._on_select_focus_point_style = on_select_focus_point_style
+        self._on_select_focus_point_size = on_select_focus_point_size
         self._on_toggle_auto_check_updates = on_toggle_auto_check_updates
         self._on_clear_skipped_update = on_clear_skipped_update
         self._on_update_check_result = on_update_check_result
@@ -138,6 +158,8 @@ class SettingsDialog(QDialog):
         self._cur_skin, self._cur_mode = normalize_skin_mode(ui_skin, ui_mode)
         self._cur_style_preset = (ui_style_preset or "classic").strip().lower()
         self._cur_taxonomy_standard = normalize_taxonomy_standard(taxonomy_standard)
+        self._cur_focus_style = normalize_focus_point_style(focus_point_style)
+        self._cur_focus_size = normalize_focus_point_size(focus_point_size)
         self._manual_update_worker: UpdateCheckWorker | None = None
         self._ai_download_worker: _BirdTraceDownloadWorker | None = None
 
@@ -151,6 +173,9 @@ class SettingsDialog(QDialog):
             burst_gap_ms=burst_gap_ms,
             ui_style_preset=self._cur_style_preset,
             taxonomy_standard=self._cur_taxonomy_standard,
+            show_focus_point=show_focus_point,
+            focus_point_style=self._cur_focus_style,
+            focus_point_size=self._cur_focus_size,
             auto_check_updates=auto_check_updates,
         )
         self._refresh_icons()
@@ -221,6 +246,9 @@ class SettingsDialog(QDialog):
         burst_gap_ms: int,
         ui_style_preset: str,
         taxonomy_standard: str,
+        show_focus_point: bool,
+        focus_point_style: str,
+        focus_point_size: str,
         auto_check_updates: bool,
     ) -> None:
         root = QVBoxLayout(self)
@@ -403,6 +431,86 @@ class SettingsDialog(QDialog):
             "鸟种名录显示体系",
             "同步控制鸟种图鉴（1508种）、地区统计、左侧鸟种树与右侧信息栏的鸟名显示；观鸟记录导出仍按「观鸟记录中心=郑四版 / eBird=AviList」输出。",
             tax_wrap,
+        )
+
+        self._add_divider(v_display)
+
+        self.btn_show_focus_point = _make_toggle_button(show_focus_point)
+        self.btn_show_focus_point.toggled.connect(self._handle_show_focus_point_toggled)
+        self._add_setting_row(
+            v_display,
+            "查看界面显示相机对焦点",
+            "在单图查看界面叠加显示相机原始对焦框（兼容索尼 ARW/JPG、佳能 CR3/CR2/JPG、尼康 NEF/JPG、富士 RAF、奥林巴斯 ORF、松下 RW2 原片；放大至 1:1 数毛时自动跟随缩放）。",
+            self.btn_show_focus_point,
+        )
+
+        self._add_divider(v_display)
+
+        fstyle_wrap = QWidget()
+        fstyle_h = QHBoxLayout(fstyle_wrap)
+        fstyle_h.setContentsMargins(0, 0, 0, 0)
+        fstyle_h.setSpacing(6)
+        self.focus_style_btn_group = QButtonGroup(self)
+        self.focus_style_btn_group.setExclusive(True)
+        self.focus_style_buttons: dict[str, QPushButton] = {}
+        for idx, (st_key, st_label) in enumerate(
+            (
+                (FOCUS_STYLE_AUTO, "自动按机身"),
+                (FOCUS_STYLE_SONY, "索尼绿框"),
+                (FOCUS_STYLE_NIKON, "尼康红框"),
+                (FOCUS_STYLE_CANON, "佳能蓝括弧"),
+            )
+        ):
+            fbtn = QPushButton(st_label)
+            fbtn.setObjectName("ThemeChoiceBtn")
+            fbtn.setCheckable(True)
+            fbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            fbtn.setChecked(st_key == focus_point_style)
+            fbtn.setEnabled(bool(show_focus_point))
+            fbtn.clicked.connect(lambda _chk=False, k=st_key: self._handle_focus_style_selected(k))
+            self.focus_style_btn_group.addButton(fbtn, idx)
+            self.focus_style_buttons[st_key] = fbtn
+            fstyle_h.addWidget(fbtn)
+
+        self._add_setting_row(
+            v_display,
+            "对焦点外观样式",
+            "默认「自动按机身」会根据 EXIF 品牌自动匹配（索尼翠绿方框 / 尼康朱红方框 / 佳能青蓝四角括弧），也可手动固定喜欢的相机取景器风格。",
+            fstyle_wrap,
+        )
+
+        self._add_divider(v_display)
+
+        fsize_wrap = QWidget()
+        fsize_h = QHBoxLayout(fsize_wrap)
+        fsize_h.setContentsMargins(0, 0, 0, 0)
+        fsize_h.setSpacing(6)
+        self.focus_size_btn_group = QButtonGroup(self)
+        self.focus_size_btn_group.setExclusive(True)
+        self.focus_size_buttons: dict[str, QPushButton] = {}
+        for idx, (sz_key, sz_label) in enumerate(
+            (
+                (FOCUS_SIZE_SMALL, "小（鸟眼极简）"),
+                (FOCUS_SIZE_MEDIUM, "中（精巧）"),
+                (FOCUS_SIZE_LARGE, "大（标准）"),
+            )
+        ):
+            zbtn = QPushButton(sz_label)
+            zbtn.setObjectName("ThemeChoiceBtn")
+            zbtn.setCheckable(True)
+            zbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            zbtn.setChecked(sz_key == focus_point_size)
+            zbtn.setEnabled(bool(show_focus_point))
+            zbtn.clicked.connect(lambda _chk=False, k=sz_key: self._handle_focus_size_selected(k))
+            self.focus_size_btn_group.addButton(zbtn, idx)
+            self.focus_size_buttons[sz_key] = zbtn
+            fsize_h.addWidget(zbtn)
+
+        self._add_setting_row(
+            v_display,
+            "对焦点框大小",
+            "调整对焦框的显示尺寸，默认「小（精巧）」居中镂空设计，方便远景小鸟与数毛时看清鸟眼细节。",
+            fsize_wrap,
         )
 
         body_v.addWidget(card_display)
@@ -601,6 +709,24 @@ class SettingsDialog(QDialog):
         self._cur_taxonomy_standard = normalize_taxonomy_standard(standard)
         if self._on_select_taxonomy_standard is not None:
             self._on_select_taxonomy_standard(self._cur_taxonomy_standard)
+
+    def _handle_show_focus_point_toggled(self, checked: bool) -> None:
+        for b in self.focus_style_buttons.values():
+            b.setEnabled(bool(checked))
+        for b in self.focus_size_buttons.values():
+            b.setEnabled(bool(checked))
+        if self._on_toggle_show_focus_point is not None:
+            self._on_toggle_show_focus_point(bool(checked))
+
+    def _handle_focus_style_selected(self, style_key: str) -> None:
+        self._cur_focus_style = normalize_focus_point_style(style_key)
+        if self._on_select_focus_point_style is not None:
+            self._on_select_focus_point_style(self._cur_focus_style)
+
+    def _handle_focus_size_selected(self, size_key: str) -> None:
+        self._cur_focus_size = normalize_focus_point_size(size_key)
+        if self._on_select_focus_point_size is not None:
+            self._on_select_focus_point_size(self._cur_focus_size)
 
     def _handle_auto_update_toggled(self, checked: bool) -> None:
         if self._on_toggle_auto_check_updates is not None:

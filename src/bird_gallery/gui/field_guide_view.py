@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QComboBox,
     QDialog,
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from bird_gallery.catalog import CatalogService, FieldGuideOverview
 from bird_gallery.gui.cover_crop_dialog import CoverCropDialog
+from bird_gallery.gui.field_guide_renderer import AsyncSpeciesCoverLoader, ResponsiveGridLayoutController
 from bird_gallery.gui.motion import RippleGridDelegate
 from bird_gallery.gui.regional_map_view import RegionalBirdStatsView
 from bird_gallery.gui.theme import apply_window_theme_chrome, get_active_theme, render_species_guide_pixmap
@@ -78,7 +81,7 @@ class SpeciesCoverPickerDialog(QDialog):
         root.addWidget(lbl_hint)
 
         self.photo_list = QListWidget()
-        self.photo_list.setObjectName("FieldGuideGrid")
+        self.photo_list.setObjectName("PhotoGrid")
         self.photo_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.photo_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.photo_list.setMovement(QListWidget.Movement.Static)
@@ -226,15 +229,20 @@ class SpeciesCoverPickerDialog(QDialog):
         self.accept()
 
 
+_UNRESOLVED_COVER = object()
+
+
 class _FieldGuideCardModel(QAbstractListModel):
-    """O(1) virtualized model for Field Guide species cards with bounded LRU QIcon cache."""
+    """O(1) virtualized model for Field Guide species cards with zero-stat path cache & async cover loader."""
 
     def __init__(self, parent: QWidget | None = None, thumbnail_dir=None) -> None:
         super().__init__(parent)
         self._thumbnail_dir = thumbnail_dir
         self._cards: list[FieldGuideSpeciesCard] = []
-        self._icon_cache: dict[tuple, QIcon] = {}
+        self._resolved_covers: list[object] = []
+        self._icon_cache: OrderedDict[tuple, QIcon] = OrderedDict()
         self._cached_theme_sig: tuple[str, str] = ("", "")
+        self.cover_loader = AsyncSpeciesCoverLoader(self, max_cache=480, max_threads=3)
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid():
@@ -247,17 +255,43 @@ class _FieldGuideCardModel(QAbstractListModel):
         if theme_sig != self._cached_theme_sig:
             self._icon_cache.clear()
             self._cached_theme_sig = theme_sig
+        self.cover_loader.reset_generation(clear_cache=False)
         self.beginResetModel()
         self._cards = cards
+        self._resolved_covers = [_UNRESOLVED_COVER] * len(cards)
         self.endResetModel()
 
     def clear_cache(self) -> None:
         self._icon_cache.clear()
+        self._resolved_covers = [_UNRESOLVED_COVER] * len(self._cards)
+        self.cover_loader.reset_generation(clear_cache=True)
 
     def card_at(self, row: int) -> FieldGuideSpeciesCard | None:
         if 0 <= row < len(self._cards):
             return self._cards[row]
         return None
+
+    def _resolve_cover_once(self, row: int, card: FieldGuideSpeciesCard) -> str | None:
+        if not card.is_lit:
+            return None
+        cached = self._resolved_covers[row]
+        if cached is not _UNRESOLVED_COVER:
+            return cached  # type: ignore[return-value]
+        cover_path = _resolve_cover_render_path(
+            card.cover_thumbnail_path,
+            card.cover_file_path,
+            thumbnail_dir=self._thumbnail_dir,
+            has_crop=card.cover_crop is not None,
+        )
+        res = str(cover_path) if cover_path is not None else None
+        self._resolved_covers[row] = res
+        return res
+
+    def fast_card_spec(self, row: int) -> tuple[FieldGuideSpeciesCard, str | None, AsyncSpeciesCoverLoader] | None:
+        if not (0 <= row < len(self._cards)):
+            return None
+        card = self._cards[row]
+        return (card, self._resolve_cover_once(row, card), self.cover_loader)
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         row = index.row()
@@ -277,13 +311,7 @@ class _FieldGuideCardModel(QAbstractListModel):
             tok = get_active_theme()
             return QColor(tok.text_primary if card.is_lit else tok.text_muted)
         if role == Qt.ItemDataRole.DecorationRole:
-            cover_path = _resolve_cover_render_path(
-                card.cover_thumbnail_path,
-                card.cover_file_path,
-                thumbnail_dir=self._thumbnail_dir,
-                has_crop=card.cover_crop is not None,
-            )
-            cover = str(cover_path) if cover_path is not None else None
+            cover = self._resolve_cover_once(row, card)
             tok = get_active_theme()
             ckey = (
                 tok.skin,
@@ -298,13 +326,12 @@ class _FieldGuideCardModel(QAbstractListModel):
             )
             cached = self._icon_cache.get(ckey)
             if cached is not None:
+                self._icon_cache.move_to_end(ckey)
                 return cached
-            if len(self._icon_cache) > 600:
-                self._icon_cache.clear()
             pix = render_species_guide_pixmap(
                 cover,
-                width=210,
-                height=166,
+                width=208,
+                height=196,
                 is_lit=card.is_lit,
                 photo_count=card.photo_count,
                 species_cn=card.common_name_cn,
@@ -314,6 +341,8 @@ class _FieldGuideCardModel(QAbstractListModel):
             )
             icon = QIcon(pix)
             self._icon_cache[ckey] = icon
+            while len(self._icon_cache) > 160:
+                self._icon_cache.popitem(last=False)
             return icon
         if role == Qt.ItemDataRole.ToolTipRole:
             if card.is_lit:
@@ -391,22 +420,29 @@ class FieldGuideView(QWidget):
         root.setContentsMargins(16, 14, 16, 10)
         root.setSpacing(12)
 
-        # 1. Hero Life-List Dashboard Card
+        # 1. Compact Hero Life-List Dashboard Card (slimmed to give grid extra breathing room)
         self.banner = QFrame()
         self.banner.setObjectName("GuideHeroBanner")
         banner_layout = QVBoxLayout(self.banner)
-        banner_layout.setContentsMargins(18, 14, 18, 14)
-        banner_layout.setSpacing(10)
+        banner_layout.setContentsMargins(16, 10, 16, 10)
+        banner_layout.setSpacing(7)
 
         top_row = QHBoxLayout()
         title_col = QVBoxLayout()
-        title_col.setSpacing(3)
+        title_col.setSpacing(2)
+        title_inline = QHBoxLayout()
+        title_inline.setSpacing(10)
         self.lbl_title = QLabel("")
         self.lbl_title.setObjectName("GuideHeroTitle")
         self._sync_hero_title()
-        title_col.addWidget(self.lbl_title)
+        title_inline.addWidget(self.lbl_title)
+        self.lbl_matched_info = QLabel("")
+        self.lbl_matched_info.setObjectName("AccentSecondaryLabel")
+        title_inline.addWidget(self.lbl_matched_info)
+        title_inline.addStretch(1)
+        title_col.addLayout(title_inline)
 
-        hint_lbl = QLabel("支持拼音首字母极速检索（如 ptcn 翠鸟、hlpl 黑脸琵鹭） ·  双击卡片查阅照片  ·  右键可更换封面或归入照片")
+        hint_lbl = QLabel("支持拼音首字母检索（如 ptcn 翠鸟） · 双击卡片看照片 · 右键可换封面或归入照片")
         hint_lbl.setObjectName("MutedHintLabel")
         title_col.addWidget(hint_lbl)
         top_row.addLayout(title_col, 1)
@@ -447,18 +483,12 @@ class FieldGuideView(QWidget):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(7)
+        self.progress_bar.setFixedHeight(6)
         banner_layout.addWidget(self.progress_bar)
 
-        bottom_banner_row = QHBoxLayout()
+        # Kept updated for programmatic consumers/tests without consuming redundant vertical height
         self.lbl_stats = QLabel("已点亮 0 / 0 种 (0.0%) · 共收录 0 张鸟片")
-        self.lbl_stats.setObjectName("SecondaryBodyLabel")
-        bottom_banner_row.addWidget(self.lbl_stats)
-        bottom_banner_row.addStretch(1)
-        self.lbl_matched_info = QLabel("")
-        self.lbl_matched_info.setObjectName("AccentSecondaryLabel")
-        bottom_banner_row.addWidget(self.lbl_matched_info)
-        banner_layout.addLayout(bottom_banner_row)
+        self.lbl_stats.setVisible(False)
         root.addWidget(self.banner)
 
         # 2. Filter Bar (Segmented Scope + Segmented Lit Status + Order/Family + Spotlight Search)
@@ -552,10 +582,23 @@ class FieldGuideView(QWidget):
         self.grid.setResizeMode(QListView.ResizeMode.Adjust)
         self.grid.setMovement(QListView.Movement.Static)
         self.grid.setUniformItemSizes(True)
-        self.grid.setIconSize(QSize(212, 168))
-        self.grid.setGridSize(QSize(226, 182))
+        self.grid.setIconSize(QSize(208, 196))
+        self.grid.setGridSize(QSize(222, 210))
         self.grid.setWordWrap(False)
-        self.grid.setSpacing(6)
+        self.grid.setSpacing(0)
+        self.grid.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.grid.verticalScrollBar().setSingleStep(42)
+        self.grid.verticalScrollBar().valueChanged.connect(self._sync_visible_cover_window)
+        self._grid_model.cover_loader.rows_ready.connect(self._on_cover_rows_ready)
+        self._responsive_grid = ResponsiveGridLayoutController(
+            self.grid,
+            ideal_card_w=208,
+            min_card_w=176,
+            max_card_w=252,
+            aspect_h_over_w=0.942,
+            cell_pad=14,
+            on_layout_changed=self._sync_visible_cover_window,
+        )
         self._ripple_delegate = RippleGridDelegate(self.grid)
         self.grid.setItemDelegate(self._ripple_delegate)
         self.grid.itemDoubleClicked.connect(self._on_item_double_clicked)
@@ -569,6 +612,34 @@ class FieldGuideView(QWidget):
         self.content_stack.addWidget(self.regional_view)
 
         root.addWidget(self.content_stack, 1)
+
+    def _sync_visible_cover_window(self) -> None:
+        vp = self.grid.viewport()
+        if vp is None:
+            return
+        grid_sz = self.grid.gridSize()
+        cell_w = max(1, grid_sz.width())
+        cell_h = max(1, grid_sz.height())
+        cols = max(1, vp.width() // cell_w)
+        scroll_y = self.grid.verticalScrollBar().value()
+        first_row = max(0, (scroll_y // cell_h) * cols - cols * 3)
+        vis_rows = (vp.height() // cell_h + 4) * cols
+        self._grid_model.cover_loader.set_visible_row_range(first_row, first_row + vis_rows + cols * 3)
+
+    def _on_cover_rows_ready(self, rows: set[int]) -> None:
+        vp = self.grid.viewport()
+        if vp is None or not rows:
+            return
+        vp_rect = vp.rect()
+        total = self._grid_model.rowCount()
+        dirty = None
+        for r in rows:
+            if 0 <= r < total:
+                rect = self.grid.visualRect(self._grid_model.index(r, 0))
+                if rect.isValid() and rect.intersects(vp_rect):
+                    dirty = rect if dirty is None else dirty.united(rect)
+        if dirty is not None:
+            vp.update(dirty)
 
     def _active_taxonomy_label(self) -> str:
         from bird_gallery.taxonomy import TAXONOMY_STANDARD_ZHENG4

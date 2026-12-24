@@ -974,14 +974,15 @@ QWidget#NavSidebarPanel QTreeView {{
     background-color: transparent;
 }}
 
-QWidget#InspectorSidebarPanel,
-QWidget#InspectorSidebarPanel QScrollArea,
-QWidget#InspectorScrollRoot {{
+QWidget#InspectorSidebarPanel {{
     background-color: {inspector_glass};
+    border-left: 1px solid {rim_left};
 }}
 
-QWidget#InspectorSidebarPanel {{
-    border-left: 1px solid {rim_left};
+QWidget#InspectorSidebarPanel QScrollArea,
+QWidget#InspectorScrollRoot {{
+    background: transparent;
+    background-color: transparent;
 }}
 
 /* Keep photo curation & field-guide canvas 100% solid and color-accurate! */
@@ -1691,7 +1692,7 @@ QListView#FilmstripGrid {{
     padding: 4px 8px 4px 8px;
 }}
 
-QListView#PhotoGrid::item, QListView#FieldGuideGrid::item {{
+QListView#PhotoGrid::item {{
     background-color: {grid_card_bg};
     border: 1px solid {tok.border_card};
     border-radius: {tok.radius_grid_card}px;
@@ -1700,17 +1701,28 @@ QListView#PhotoGrid::item, QListView#FieldGuideGrid::item {{
     color: {tok.text_secondary};
 }}
 
-QListView#PhotoGrid::item:hover, QListView#FieldGuideGrid::item:hover {{
+QListView#PhotoGrid::item:hover {{
     background-color: {grid_card_hover};
     border: 1px solid {tok.border_strong};
     color: {tok.text_primary};
 }}
 
-QListView#PhotoGrid::item:selected, QListView#FieldGuideGrid::item:selected {{
+QListView#PhotoGrid::item:selected {{
     background-color: {grid_card_sel_bg};
     border: 2px solid {tok.selection_ring};
     padding: 4px;
     color: {tok.text_primary};
+}}
+
+/* Field Guide cards are self-contained Scheme B Museum Specimen cards painted by RippleGridDelegate:
+   keep ::item completely transparent with zero margin/padding to eliminate double-box & top/bottom drift. */
+QListView#FieldGuideGrid::item,
+QListView#FieldGuideGrid::item:hover,
+QListView#FieldGuideGrid::item:selected {{
+    background-color: transparent;
+    border: none;
+    margin: 0px;
+    padding: 0px;
 }}
 
 QListView#FilmstripGrid::item {{
@@ -3581,8 +3593,8 @@ def _load_cover_pixmap(
 def render_species_guide_pixmap(
     cover_source: str | Path | None,
     *,
-    width: int = 194,
-    height: int = 138,
+    width: int = 208,
+    height: int = 196,
     is_lit: bool = False,
     photo_count: int = 0,
     species_cn: str = "",
@@ -3590,183 +3602,207 @@ def render_species_guide_pixmap(
     family_cn: str = "",
     cover_crop: tuple[float, float, float, float] | None = None,
 ) -> QPixmap:
-    """Render an editorial Song-aesthetic Bird Field Guide card with full-bleed cover & typography."""
+    """Render Scheme B Museum Specimen Field Guide card (flush 4:3 top photo + separate nameplate).
+
+    Uses 2x internal oversampling (`devicePixelRatio = 2.0`) so text, borders, and bird feathers stay
+    razor-sharp on 125%–200% Windows/macOS HiDPI screens while preserving exact logical card geometry.
+    """
+    _ = family_cn  # Intentionally omitted per clean museum nameplate design
     tok = get_active_theme()
-    canvas = QPixmap(width, height)
+    dpr = 2.0
+    canvas = QPixmap(int(round(width * dpr)), int(round(height * dpr)))
+    canvas.setDevicePixelRatio(dpr)
     canvas.fill(Qt.GlobalColor.transparent)
 
     painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-    rect = QRectF(1.0, 1.0, width - 2.0, height - 2.0)
+    card_rect = QRectF(0.75, 0.75, float(width) - 1.5, float(height) - 1.5)
     radius = 11.0 if tok.is_nordic else 9.0
-    clip = QPainterPath()
-    clip.addRoundedRect(rect, radius, radius)
+    card_clip = QPainterPath()
+    card_clip.addRoundedRect(card_rect, radius, radius)
 
+    # 1. Clean single-layer card surface (Scheme B Museum Specimen plate)
     if tok.is_dark:
-        bg_grad = QLinearGradient(0, 0, width, height)
         if is_lit:
-            bg_grad.setColorAt(0.0, QColor("#203129" if tok.is_nordic else "#102422"))
-            bg_grad.setColorAt(1.0, QColor("#1D2621" if tok.is_nordic else "#111A28"))
+            plate_bg = QColor("#212925" if tok.is_nordic else "#182130")
         else:
-            bg_grad.setColorAt(0.0, QColor("#212622" if tok.is_nordic else "#131924"))
-            bg_grad.setColorAt(1.0, QColor("#1A1E1B" if tok.is_nordic else "#0F131C"))
-        painter.fillPath(clip, bg_grad)
+            plate_bg = QColor("#1B211E" if tok.is_nordic else "#121824")
+        recess_bg = QColor("#26302B" if tok.is_nordic else "#1C2434")
+        divider_c = QColor(255, 255, 255, 22)
+        border_c = QColor("#36463E" if tok.is_nordic else "#2D3B52") if is_lit else QColor("#2A332E" if tok.is_nordic else "#202A3B")
     else:
-        bg_grad = QLinearGradient(0, 0, width, height)
-        if is_lit:
-            bg_grad.setColorAt(0.0, QColor(tok.primary_container))
-            bg_grad.setColorAt(1.0, QColor(tok.secondary_container))
-        else:
-            bg_grad.setColorAt(0.0, QColor(tok.card_bg))
-            bg_grad.setColorAt(1.0, QColor(tok.stage_bg))
-        painter.fillPath(clip, bg_grad)
+        plate_bg = QColor("#FFFFFF") if is_lit else QColor("#F7F4EE" if tok.is_nordic else "#F5F7FA")
+        recess_bg = QColor("#ECE7DE" if tok.is_nordic else "#E7ECF2")
+        divider_c = QColor("#EBE6DC" if tok.is_nordic else "#E2E8F0")
+        border_c = QColor("#D5CEC0" if tok.is_nordic else "#CBD5E1") if is_lit else QColor("#DFD9CD" if tok.is_nordic else "#DCE3EC")
 
+    painter.fillPath(card_clip, plate_bg)
+
+    # Separate top photo stage vs bottom nameplate (when species_cn is provided)
+    has_nameplate = bool(species_cn)
+    nameplate_h = max(46.0, min(54.0, float(height) * 0.285)) if has_nameplate else 0.0
+    photo_h = max(40.0, float(height) - nameplate_h)
+    photo_rect = QRectF(0.75, 0.75, float(width) - 1.5, photo_h - 0.75)
+
+    # Top-rounded clip for the photo window (rounded on all 4 corners if cover-only picker card)
+    photo_clip = QPainterPath()
+    if has_nameplate:
+        x, y, w, h = photo_rect.x(), photo_rect.y(), photo_rect.width(), photo_rect.height()
+        r = radius
+        photo_clip.moveTo(x + r, y)
+        photo_clip.lineTo(x + w - r, y)
+        photo_clip.quadTo(x + w, y, x + w, y + r)
+        photo_clip.lineTo(x + w, y + h)
+        photo_clip.lineTo(x, y + h)
+        photo_clip.lineTo(x, y + r)
+        photo_clip.quadTo(x, y, x + r, y)
+        photo_clip.closeSubpath()
+    else:
+        photo_clip.addRoundedRect(card_rect, radius, radius)
+
+    # 2. Top photo stage (100% unobstructed bird composition!)
     loaded = False
     if is_lit and cover_source:
-        pix = _load_cover_pixmap(cover_source, width, height, crop_norm=cover_crop)
+        req_w = int(round(photo_rect.width() * dpr))
+        req_h = int(round(photo_rect.height() * dpr))
+        pix = _load_cover_pixmap(cover_source, req_w, req_h, crop_norm=cover_crop)
         if not pix.isNull():
             scaled = pix.scaled(
-                width,
-                height,
+                req_w,
+                req_h,
                 Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            sx = max(0, (scaled.width() - width) // 2)
-            sy = max(0, (scaled.height() - height) // 2)
+            sx = max(0, (scaled.width() - req_w) // 2)
+            sy = max(0, (scaled.height() - req_h) // 2)
             painter.save()
-            painter.setClipPath(clip)
-            painter.drawPixmap(0, 0, scaled, sx, sy, width, height)
-            top_scrim = QLinearGradient(0, 0, 0, 40)
-            top_scrim.setColorAt(0.0, QColor(8, 12, 18, 130))
-            top_scrim.setColorAt(1.0, QColor(8, 12, 18, 0))
-            painter.fillRect(QRectF(0, 0, width, 40), top_scrim)
-            if species_cn:
-                bot_h = min(float(height) * 0.56, 78.0)
-                bot_scrim = QLinearGradient(0, height - bot_h, 0, height)
-                bot_scrim.setColorAt(0.0, QColor(8, 12, 18, 0))
-                bot_scrim.setColorAt(0.55, QColor(8, 12, 18, 175))
-                bot_scrim.setColorAt(1.0, QColor(8, 12, 18, 232))
-                painter.fillRect(QRectF(0, height - bot_h, width, bot_h), bot_scrim)
+            painter.setClipPath(photo_clip)
+            painter.drawPixmap(photo_rect, scaled, QRectF(sx, sy, req_w, req_h))
             painter.restore()
             loaded = True
 
     if not loaded:
-        # Subtle editorial inner hairline frame for unlit Xuan-paper cards
-        if not is_lit:
-            inner_rect = QRectF(7.0, 7.0, width - 14.0, height - 14.0)
-            inner_pen = QPen(
-                QColor(255, 255, 255, 16) if tok.is_dark else QColor(15, 23, 42, 18),
-                1.0,
-                Qt.PenStyle.DashLine,
-            )
-            painter.setPen(inner_pen)
-            painter.drawRoundedRect(inner_rect, max(4.0, radius - 4.0), max(4.0, radius - 4.0))
+        # Clean inset matte frame for unlit cards (same bottom horizon as lit photos!)
+        if has_nameplate:
+            inset_r = QRectF(7.0, 7.0, float(width) - 14.0, max(24.0, photo_h - 11.0))
+            inset_path = QPainterPath()
+            inset_path.addRoundedRect(inset_r, 6.5, 6.5)
+            painter.fillPath(inset_path, recess_bg)
+            cx = inset_r.center().x()
+            cy = inset_r.center().y()
+        else:
+            painter.fillPath(photo_clip, recess_bg)
+            cx = width * 0.5
+            cy = height * 0.48
 
-        cx = width * 0.5
-        cy = height * (0.40 if species_cn else 0.52)
         bird = QPainterPath()
-        bird.moveTo(cx - 22, cy + 10)
-        bird.quadTo(cx - 6, cy - 22, cx + 22, cy - 10)
-        bird.quadTo(cx + 8, cy + 6, cx - 22, cy + 10)
+        bird.moveTo(cx - 19, cy + 8)
+        bird.quadTo(cx - 5, cy - 19, cx + 19, cy - 8)
+        bird.quadTo(cx + 7, cy + 5, cx - 19, cy + 8)
         tail = QPainterPath()
-        tail.moveTo(cx - 24, cy + 15)
-        tail.quadTo(cx + 4, cy + 0, cx + 26, cy + 6)
-        tail.quadTo(cx + 2, cy + 20, cx - 24, cy + 15)
+        tail.moveTo(cx - 21, cy + 13)
+        tail.quadTo(cx + 3, cy, cx + 23, cy + 5)
+        tail.quadTo(cx + 2, cy + 17, cx - 21, cy + 13)
 
         if is_lit:
-            painter.fillPath(bird, QColor(16, 185, 129, 185))
-            painter.fillPath(tail, QColor(14, 165, 233, 160))
+            painter.fillPath(bird, QColor(16, 185, 129, 175))
+            painter.fillPath(tail, QColor(14, 165, 233, 145))
         else:
-            sil_alpha = 72 if tok.is_dark else 42
-            painter.fillPath(bird, QColor(100, 116, 139, sil_alpha))
-            painter.fillPath(tail, QColor(71, 85, 105, sil_alpha))
-            if not species_cn:
-                painter.setPen(QPen(QColor(tok.text_muted)))
-                painter.setFont(QFont("Microsoft YaHei UI", 8))
-                painter.drawText(
-                    QRect(0, height - 28, width, 20),
-                    Qt.AlignmentFlag.AlignCenter,
-                    "待拍摄解锁",
-                )
+            sil_alpha = 68 if tok.is_dark else 46
+            painter.fillPath(bird, QColor(115, 128, 122, sil_alpha))
+            painter.fillPath(tail, QColor(88, 100, 96, sil_alpha))
 
-    border_c = (
-        QColor(tok.primary)
-        if is_lit
-        else (QColor(255, 255, 255, 18) if tok.is_dark else QColor(15, 23, 42, 26))
-    )
-    if is_lit:
-        border_c.setAlpha(130)
-    painter.setPen(QPen(border_c, 1.2 if is_lit else 1.0))
-    painter.drawPath(clip)
+    # Crisp 1px horizon divider between top photo & bottom nameplate (lit cards)
+    if has_nameplate and loaded:
+        painter.save()
+        painter.setPen(QPen(divider_c, 1.0))
+        painter.drawLine(QPointF(1.0, photo_h), QPointF(float(width) - 1.0, photo_h))
+        painter.restore()
 
-    # Unified UI font family matching the main application interface
     app_inst = QApplication.instance()
     ui_font_family = app_inst.font().family() if app_inst is not None and app_inst.font().family() else "Microsoft YaHei UI"
 
-    # Top-left status / photo count badge
-    painter.setFont(QFont(ui_font_family, 8, QFont.Weight.DemiBold))
+    # 3. Minimalist top-right count badge (lit cards only — keeps unlit cards ultra-serene!)
     if is_lit:
-        seal_txt = f"{photo_count} 张" if species_cn else f"已点亮 · {photo_count}张"
+        badge_font = QFont(ui_font_family)
+        badge_font.setPixelSize(11)
+        badge_font.setWeight(QFont.Weight.DemiBold)
+        badge_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        painter.setFont(badge_font)
+        seal_txt = f"{photo_count} 张" if photo_count > 0 else "已点亮"
+        fm_p = painter.fontMetrics()
+        pill_w = fm_p.horizontalAdvance(seal_txt) + 12
+        px = max(8, int(round(width - pill_w - 8)))
         _draw_frosted_pill(
             painter,
-            8,
+            px,
             8,
             seal_txt,
-            bg=QColor(11, 39, 31, 224),
-            fg=QColor("#ECFDF5"),
-            border=QColor(16, 185, 129, 155),
-            dot_color=QColor("#34D399"),
+            bg=QColor(14, 24, 20, 188),
+            fg=QColor("#F4FAF7"),
+            border=QColor(255, 255, 255, 38),
         )
-    else:
-        if tok.is_dark:
-            _draw_frosted_pill(
-                painter,
-                8,
-                8,
-                "未点亮",
-                bg=QColor(26, 31, 27, 210) if tok.is_nordic else QColor(18, 23, 34, 205),
-                fg=QColor("#888D84" if tok.is_nordic else "#64748B"),
-                border=QColor(60, 69, 62, 110) if tok.is_nordic else QColor(51, 65, 85, 90),
-            )
-        else:
-            _draw_frosted_pill(
-                painter,
-                8,
-                8,
-                "未点亮",
-                bg=QColor(255, 255, 255, 220),
-                fg=QColor(tok.text_muted),
-                border=QColor(tok.border_control),
-            )
 
-    # Embedded typography footer inside the card (unified UI font, no family badge)
-    if species_cn:
+    # 4. Crisp bottom Museum Specimen nameplate (fixed height, razor-aligned baseline!)
+    if has_nameplate:
         pad_x = 11
-        max_w = max(40, width - pad_x * 2)
-        cn_font = QFont(ui_font_family, 11, QFont.Weight.Bold)
+        dot_reserve = 16
+        max_w = max(40, width - pad_x * 2 - dot_reserve)
+        top_y = photo_h + max(5.0, (nameplate_h - 38.0) * 0.5)
+
+        cn_font = QFont(ui_font_family)
+        cn_font.setPixelSize(13)
+        cn_font.setWeight(QFont.Weight.Bold)
+        cn_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         painter.setFont(cn_font)
         fm_cn = painter.fontMetrics()
         cn_disp = fm_cn.elidedText(species_cn, Qt.TextElideMode.ElideRight, max_w)
-        cn_col = QColor("#FFFFFF") if (is_lit and loaded) else QColor(tok.text_primary if is_lit else tok.text_secondary)
+        cn_col = QColor(tok.text_primary if is_lit else tok.text_secondary)
         painter.setPen(cn_col)
-        cn_y = height - (36 if scientific_name else 22)
-        painter.drawText(QRect(pad_x, cn_y, max_w, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, cn_disp)
+        painter.drawText(
+            QRectF(pad_x, top_y, max_w, 20.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            cn_disp,
+        )
+
+        # Right status dot aligned with Chinese name (solid emerald = lit, subtle hollow ring = unlit)
+        dot_cx = float(width) - 14.0
+        dot_cy = top_y + 10.0
+        painter.save()
+        if is_lit:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#34D399" if tok.is_dark else "#2B8A6E"))
+            painter.drawEllipse(QPointF(dot_cx, dot_cy), 3.4, 3.4)
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(tok.text_muted), 1.1))
+            painter.drawEllipse(QPointF(dot_cx, dot_cy), 3.0, 3.0)
+        painter.restore()
 
         if scientific_name:
-            sci_font = QFont(ui_font_family, 8)
+            sci_font = QFont(ui_font_family)
+            sci_font.setPixelSize(11)
             sci_font.setItalic(True)
+            sci_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
             painter.setFont(sci_font)
             fm_sci = painter.fontMetrics()
-            sci_disp = fm_sci.elidedText(scientific_name, Qt.TextElideMode.ElideRight, max_w)
-            sci_col = QColor(226, 232, 240, 210) if (is_lit and loaded) else QColor(tok.text_muted)
-            painter.setPen(sci_col)
+            sci_max_w = max(40, width - pad_x * 2)
+            sci_disp = fm_sci.elidedText(scientific_name, Qt.TextElideMode.ElideRight, sci_max_w)
+            painter.setPen(QColor(tok.text_muted))
             painter.drawText(
-                QRect(pad_x, height - 18, max_w, 14),
+                QRectF(pad_x, top_y + 20.5, sci_max_w, 16.0),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 sci_disp,
             )
+
+    # 5. Single crisp outer hairline border
+    painter.save()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(border_c, 1.0))
+    painter.drawPath(card_clip)
+    painter.restore()
 
     painter.end()
     return canvas
@@ -3783,6 +3819,7 @@ def _draw_frosted_pill(
     border: QColor | None = None,
     dot_color: QColor | None = None,
 ) -> None:
+    painter.save()
     metrics = painter.fontMetrics()
     dot_space = 11 if dot_color is not None else 0
     w = metrics.horizontalAdvance(text) + 12 + dot_space
@@ -3794,6 +3831,7 @@ def _draw_frosted_pill(
     painter.fillPath(path, bg)
 
     if border is not None:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border, 1.0))
         painter.drawPath(path)
 
@@ -3807,3 +3845,4 @@ def _draw_frosted_pill(
 
     painter.setPen(fg)
     painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, text)
+    painter.restore()

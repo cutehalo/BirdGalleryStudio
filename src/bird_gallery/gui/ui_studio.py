@@ -814,8 +814,12 @@ class UIStyleStudioWindow(QDialog):
         self.preview_guide_grid.setViewMode(QListWidget.ViewMode.IconMode)
         self.preview_guide_grid.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.preview_guide_grid.setMovement(QListWidget.Movement.Static)
-        self.preview_guide_grid.setIconSize(QSize(200, 156))
-        self.preview_guide_grid.setGridSize(QSize(218, 174))
+        self.preview_guide_grid.setIconSize(QSize(208, 196))
+        self.preview_guide_grid.setGridSize(QSize(222, 210))
+        self.preview_guide_grid.setSpacing(2)
+        from bird_gallery.gui.motion import RippleGridDelegate
+        self._preview_guide_delegate = RippleGridDelegate(self.preview_guide_grid)
+        self.preview_guide_grid.setItemDelegate(self._preview_guide_delegate)
         lay.addWidget(self.preview_guide_grid, 1)
 
         return page
@@ -885,8 +889,8 @@ class UIStyleStudioWindow(QDialog):
                     qimg.save(str(cover_file), "PNG")
             g_pix = render_species_guide_pixmap(
                 cover_file,
-                width=198,
-                height=154,
+                width=208,
+                height=196,
                 is_lit=(idx < 3),
                 photo_count=count if idx < 3 else 0,
                 species_cn=sp_cn,

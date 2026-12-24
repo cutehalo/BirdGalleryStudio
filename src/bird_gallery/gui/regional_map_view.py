@@ -21,7 +21,9 @@ from PySide6.QtGui import (
     QPen,
     QPolygonF,
 )
+from collections import OrderedDict
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -38,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from bird_gallery.catalog import CatalogService
 from bird_gallery.china_regions import format_province_display_name
+from bird_gallery.gui.field_guide_renderer import AsyncSpeciesCoverLoader, ResponsiveGridLayoutController
 from bird_gallery.gui.table_utils import SortableTableWidgetItem, configure_modern_table
 from bird_gallery.gui.motion import RippleGridDelegate
 from bird_gallery.gui.theme import get_active_theme, render_species_guide_pixmap
@@ -481,15 +484,20 @@ class ChinaAdminMapWidget(QWidget):
         p.drawText(QRectF(ix, iy + ih - 15, iw, 14), Qt.AlignmentFlag.AlignCenter, "南海诸岛")
 
 
+_UNRESOLVED_REGIONAL_COVER = object()
+
+
 class _RegionalSpeciesModel(QAbstractListModel):
-    """Lightweight virtualized species card model for the active regional scope."""
+    """Lightweight virtualized species card model for the active regional scope (zero-stat + async covers)."""
 
     def __init__(self, parent: QWidget | None = None, thumbnail_dir=None) -> None:
         super().__init__(parent)
         self._thumbnail_dir = thumbnail_dir
         self._cards: list[FieldGuideSpeciesCard] = []
-        self._icon_cache: dict[tuple, QIcon] = {}
+        self._resolved_covers: list[object] = []
+        self._icon_cache: OrderedDict[tuple, QIcon] = OrderedDict()
         self._theme_sig: tuple[str, str] = ("", "")
+        self.cover_loader = AsyncSpeciesCoverLoader(self, max_cache=320, max_threads=3)
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid():
@@ -502,12 +510,43 @@ class _RegionalSpeciesModel(QAbstractListModel):
         if sig != self._theme_sig:
             self._icon_cache.clear()
             self._theme_sig = sig
+        self.cover_loader.reset_generation(clear_cache=False)
         self.beginResetModel()
         self._cards = list(cards)
+        self._resolved_covers = [_UNRESOLVED_REGIONAL_COVER] * len(self._cards)
         self.endResetModel()
 
     def clear_cache(self) -> None:
         self._icon_cache.clear()
+        self._resolved_covers = [_UNRESOLVED_REGIONAL_COVER] * len(self._cards)
+        self.cover_loader.reset_generation(clear_cache=True)
+
+    def _resolve_cover_once(self, row: int, card: FieldGuideSpeciesCard) -> str | None:
+        cached = self._resolved_covers[row]
+        if cached is not _UNRESOLVED_REGIONAL_COVER:
+            return cached  # type: ignore[return-value]
+        cover_path = None
+        if card.cover_crop is not None and card.cover_file_path:
+            from pathlib import Path
+
+            orig_p = Path(card.cover_file_path)
+            if orig_p.is_file():
+                cover_path = orig_p
+        if cover_path is None:
+            cover_path = resolve_best_preview_path(
+                card.cover_thumbnail_path,
+                card.cover_file_path,
+                thumbnail_dir=self._thumbnail_dir,
+            )
+        res = str(cover_path) if cover_path is not None else None
+        self._resolved_covers[row] = res
+        return res
+
+    def fast_card_spec(self, row: int) -> tuple[FieldGuideSpeciesCard, str | None, AsyncSpeciesCoverLoader] | None:
+        if not (0 <= row < len(self._cards)):
+            return None
+        card = self._cards[row]
+        return (card, self._resolve_cover_once(row, card), self.cover_loader)
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         row = index.row()
@@ -519,31 +558,17 @@ class _RegionalSpeciesModel(QAbstractListModel):
         if role == Qt.ItemDataRole.DisplayRole:
             return ""
         if role == Qt.ItemDataRole.DecorationRole:
-            cover_path = None
-            if card.cover_crop is not None and card.cover_file_path:
-                from pathlib import Path
-
-                orig_p = Path(card.cover_file_path)
-                if orig_p.is_file():
-                    cover_path = orig_p
-            if cover_path is None:
-                cover_path = resolve_best_preview_path(
-                    card.cover_thumbnail_path,
-                    card.cover_file_path,
-                    thumbnail_dir=self._thumbnail_dir,
-                )
-            cover = str(cover_path) if cover_path is not None else None
+            cover = self._resolve_cover_once(row, card)
             tok = get_active_theme()
             ckey = (tok.skin, tok.mode, cover, card.cover_crop, card.photo_count, card.common_name_cn, card.family_cn)
             cached = self._icon_cache.get(ckey)
             if cached is not None:
+                self._icon_cache.move_to_end(ckey)
                 return cached
-            if len(self._icon_cache) > 400:
-                self._icon_cache.clear()
             pix = render_species_guide_pixmap(
                 cover,
-                width=168,
-                height=134,
+                width=178,
+                height=168,
                 is_lit=True,
                 photo_count=card.photo_count,
                 species_cn=card.common_name_cn,
@@ -553,6 +578,8 @@ class _RegionalSpeciesModel(QAbstractListModel):
             )
             icon = QIcon(pix)
             self._icon_cache[ckey] = icon
+            while len(self._icon_cache) > 120:
+                self._icon_cache.popitem(last=False)
             return icon
         if role == Qt.ItemDataRole.ToolTipRole:
             first_seen = f"\n该区首见：{card.first_seen_date}" if card.first_seen_date else ""
@@ -741,9 +768,22 @@ class RegionalBirdStatsView(QWidget):
         self.species_grid.setResizeMode(QListView.ResizeMode.Adjust)
         self.species_grid.setMovement(QListView.Movement.Static)
         self.species_grid.setUniformItemSizes(True)
-        self.species_grid.setIconSize(QSize(170, 136))
-        self.species_grid.setGridSize(QSize(184, 150))
-        self.species_grid.setSpacing(5)
+        self.species_grid.setIconSize(QSize(178, 168))
+        self.species_grid.setGridSize(QSize(190, 180))
+        self.species_grid.setSpacing(0)
+        self.species_grid.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.species_grid.verticalScrollBar().setSingleStep(36)
+        self.species_grid.verticalScrollBar().valueChanged.connect(self._sync_visible_species_window)
+        self._species_model.cover_loader.rows_ready.connect(self._on_species_covers_ready)
+        self._responsive_species_grid = ResponsiveGridLayoutController(
+            self.species_grid,
+            ideal_card_w=178,
+            min_card_w=154,
+            max_card_w=220,
+            aspect_h_over_w=0.944,
+            cell_pad=12,
+            on_layout_changed=self._sync_visible_species_window,
+        )
         self._ripple_delegate = RippleGridDelegate(self.species_grid)
         self.species_grid.setItemDelegate(self._ripple_delegate)
         self.species_grid.doubleClicked.connect(self._on_species_double_clicked)
@@ -756,6 +796,34 @@ class RegionalBirdStatsView(QWidget):
         root.addWidget(v_split, 1)
 
     # ---------------- Navigation & Refresh ----------------
+
+    def _sync_visible_species_window(self) -> None:
+        vp = self.species_grid.viewport()
+        if vp is None:
+            return
+        grid_sz = self.species_grid.gridSize()
+        cell_w = max(1, grid_sz.width())
+        cell_h = max(1, grid_sz.height())
+        cols = max(1, vp.width() // cell_w)
+        scroll_y = self.species_grid.verticalScrollBar().value()
+        first_row = max(0, (scroll_y // cell_h) * cols - cols * 3)
+        vis_rows = (vp.height() // cell_h + 4) * cols
+        self._species_model.cover_loader.set_visible_row_range(first_row, first_row + vis_rows + cols * 3)
+
+    def _on_species_covers_ready(self, rows: set[int]) -> None:
+        vp = self.species_grid.viewport()
+        if vp is None or not rows:
+            return
+        vp_rect = vp.rect()
+        total = self._species_model.rowCount()
+        dirty = None
+        for r in rows:
+            if 0 <= r < total:
+                rect = self.species_grid.visualRect(self._species_model.index(r, 0))
+                if rect.isValid() and rect.intersects(vp_rect):
+                    dirty = rect if dirty is None else dirty.united(rect)
+        if dirty is not None:
+            vp.update(dirty)
 
     def refresh(self) -> None:
         """Rebuild statistics from SQLite and repaint map, ranking table, and species grid."""

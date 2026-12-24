@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
+    QGraphicsPathItem,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
     QGraphicsScene,
@@ -21,6 +22,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from bird_gallery.focus_point import (
+    FOCUS_SIZE_MULTIPLIERS,
+    FOCUS_SIZE_SMALL,
+    FOCUS_STYLE_AUTO,
+    FOCUS_STYLE_CANON,
+    FOCUS_STYLE_NIKON,
+    FocusPointInfo,
+    extract_focus_points,
+    normalize_focus_point_size,
+    normalize_focus_point_style,
+    resolve_focus_brand_style,
+)
 from bird_gallery.gui.icons import get_svg_icon
 from bird_gallery.gui.theme import get_active_theme
 from bird_gallery.gui.workers import HighResPreviewWorker, WorkerTracker
@@ -147,6 +160,38 @@ class _ImageGraphicsView(QGraphicsView):
         self._scene.addItem(self._crop_rect_item)
         self._refresh_crop_overlay_style()
 
+        # Vector camera AF focus-point overlay (shadow outline + crisp emerald viewfinder bracket)
+        self._focus_shadow_item = QGraphicsPathItem()
+        self._focus_shadow_item.setZValue(14.5)
+        self._focus_shadow_item.setVisible(False)
+        shadow_pen = QPen(QColor(0, 0, 0, 175), 3.6)
+        shadow_pen.setCosmetic(True)
+        shadow_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        self._focus_shadow_item.setPen(shadow_pen)
+        self._scene.addItem(self._focus_shadow_item)
+
+        self._focus_primary_item = QGraphicsPathItem()
+        self._focus_primary_item.setZValue(15.0)
+        self._focus_primary_item.setVisible(False)
+        focus_pen = QPen(QColor("#22E86B"), 1.9)
+        focus_pen.setCosmetic(True)
+        focus_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        self._focus_primary_item.setPen(focus_pen)
+        self._scene.addItem(self._focus_primary_item)
+
+        self._focus_secondary_item = QGraphicsPathItem()
+        self._focus_secondary_item.setZValue(14.8)
+        self._focus_secondary_item.setVisible(False)
+        sec_pen = QPen(QColor(255, 255, 255, 200), 1.4)
+        sec_pen.setCosmetic(True)
+        self._focus_secondary_item.setPen(sec_pen)
+        self._scene.addItem(self._focus_secondary_item)
+
+        self._show_focus_points: bool = False
+        self._focus_style: str = FOCUS_STYLE_AUTO
+        self._focus_size: str = FOCUS_SIZE_SMALL
+        self._focus_info: FocusPointInfo | None = None
+
         self._crop_mode = False
         self._crop_dragging = False
         self._crop_origin_norm: tuple[float, float] | None = None
@@ -215,6 +260,150 @@ class _ImageGraphicsView(QGraphicsView):
         self._crop_rect_item.setRect(QRectF(rx1, ry1, max(1.0, rx2 - rx1), max(1.0, ry2 - ry1)))
         self._crop_rect_item.setVisible(True)
 
+    def set_show_focus_points(self, enabled: bool) -> None:
+        self._show_focus_points = bool(enabled)
+        self._sync_focus_point_overlay()
+
+    def set_focus_point_style(self, style: str) -> None:
+        self._focus_style = normalize_focus_point_style(style)
+        self._sync_focus_point_overlay()
+
+    def set_focus_point_size(self, size: str) -> None:
+        self._focus_size = normalize_focus_point_size(size)
+        self._sync_focus_point_overlay()
+
+    def set_focus_point_info(self, info: FocusPointInfo | None) -> None:
+        self._focus_info = info
+        self._sync_focus_point_overlay()
+
+    def _sync_focus_point_overlay(self) -> None:
+        bounds = self._image_scene_rect()
+        if (
+            not self._show_focus_points
+            or self._focus_info is None
+            or not self._focus_info.boxes
+            or bounds.width() <= 1.0
+            or bounds.height() <= 1.0
+        ):
+            self._focus_shadow_item.setVisible(False)
+            self._focus_primary_item.setVisible(False)
+            self._focus_secondary_item.setVisible(False)
+            return
+
+        effective_style = resolve_focus_brand_style(self._focus_style, self._focus_info.brand)
+        size_mult = FOCUS_SIZE_MULTIPLIERS.get(self._focus_size, 0.40)
+
+        # Configure authentic per-brand EVF pen colors & razor-thin line weights (cosmetic -> sharp at any zoom!)
+        if effective_style == FOCUS_STYLE_NIKON:
+            pri_color = QColor("#FF3B30")       # Nikon Z / NX Studio crimson red
+            sec_color = QColor(255, 255, 255, 210)
+            pri_w = 1.5
+            sh_w = 2.6
+        elif effective_style == FOCUS_STYLE_CANON:
+            pri_color = QColor("#29C7FF")       # Canon EOS R / DPP vivid cyan brackets
+            sec_color = QColor(255, 255, 255, 200)
+            pri_w = 1.6
+            sh_w = 2.7
+        else:
+            pri_color = QColor("#39F05A")       # Sony A1 Bird-Eye AF crisp emerald green
+            sec_color = QColor(235, 245, 240, 195)
+            pri_w = 1.5
+            sh_w = 2.6
+
+        sh_pen = QPen(QColor(0, 0, 0, 150), sh_w)
+        sh_pen.setCosmetic(True)
+        sh_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        self._focus_shadow_item.setPen(sh_pen)
+
+        pri_pen = QPen(pri_color, pri_w)
+        pri_pen.setCosmetic(True)
+        pri_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        self._focus_primary_item.setPen(pri_pen)
+
+        sec_pen = QPen(sec_color, 1.3)
+        sec_pen.setCosmetic(True)
+        sec_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        self._focus_secondary_item.setPen(sec_pen)
+
+        pri_path = QPainterPath()
+        sec_path = QPainterPath()
+        sh_path = QPainterPath()
+
+        def _add_corner_brackets(path: QPainterPath, r: QRectF, arm_ratio: float = 0.28) -> None:
+            ax = r.width() * arm_ratio
+            ay = r.height() * arm_ratio
+            x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
+            # Top-left
+            path.moveTo(x1, y1 + ay)
+            path.lineTo(x1, y1)
+            path.lineTo(x1 + ax, y1)
+            # Top-right
+            path.moveTo(x2 - ax, y1)
+            path.lineTo(x2, y1)
+            path.lineTo(x2, y1 + ay)
+            # Bottom-right
+            path.moveTo(x2, y2 - ay)
+            path.lineTo(x2, y2)
+            path.lineTo(x2 - ax, y2)
+            # Bottom-left
+            path.moveTo(x1 + ax, y2)
+            path.lineTo(x1, y2)
+            path.lineTo(x1, y2 - ay)
+
+        def _add_edge_ticks(path: QPainterPath, r: QRectF, tick_len: float, outward: bool = False) -> None:
+            cx, cy = r.center().x(), r.center().y()
+            x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
+            if outward:
+                path.moveTo(cx, y1)
+                path.lineTo(cx, y1 - tick_len)
+                path.moveTo(cx, y2)
+                path.lineTo(cx, y2 + tick_len)
+                path.moveTo(x1, cy)
+                path.lineTo(x1 - tick_len, cy)
+                path.moveTo(x2, cy)
+                path.lineTo(x2 + tick_len, cy)
+            else:
+                path.moveTo(cx, y1)
+                path.lineTo(cx, y1 + tick_len)
+                path.moveTo(cx, y2)
+                path.lineTo(cx, y2 - tick_len)
+                path.moveTo(x1, cy)
+                path.lineTo(x1 + tick_len, cy)
+                path.moveTo(x2, cy)
+                path.lineTo(x2 - tick_len, cy)
+
+        for box in self._focus_info.boxes:
+            cx = bounds.left() + box.nx * bounds.width()
+            cy = bounds.top() + box.ny * bounds.height()
+            bw = max(4.0, box.nw * bounds.width() * size_mult)
+            bh = max(4.0, box.nh * bounds.height() * size_mult)
+            rect = QRectF(cx - bw * 0.5, cy - bh * 0.5, bw, bh)
+            target = pri_path if box.primary else sec_path
+
+            if effective_style == FOCUS_STYLE_CANON:
+                # Canon EOS R: sleek open 4-corner brackets (unobstructed center for bird eye!)
+                _add_corner_brackets(target, rect, arm_ratio=0.30)
+                _add_corner_brackets(sh_path, rect, arm_ratio=0.30)
+            elif effective_style == FOCUS_STYLE_NIKON:
+                # Nikon Z / NX Studio: crisp red square + subtle outward midpoint ticks
+                target.addRect(rect)
+                sh_path.addRect(rect)
+                if box.primary:
+                    tlen = max(1.8, min(bw, bh) * 0.16)
+                    _add_edge_ticks(target, rect, tlen, outward=True)
+                    _add_edge_ticks(sh_path, rect, tlen, outward=True)
+            else:
+                # Sony A1 / A6700 Bird-Eye AF: pure ultra-clean emerald square (zero inner clutter!)
+                target.addRect(rect)
+                sh_path.addRect(rect)
+
+        self._focus_shadow_item.setPath(sh_path)
+        self._focus_primary_item.setPath(pri_path)
+        self._focus_secondary_item.setPath(sec_path)
+        self._focus_shadow_item.setVisible(True)
+        self._focus_primary_item.setVisible(not pri_path.isEmpty())
+        self._focus_secondary_item.setVisible(not sec_path.isEmpty())
+
     def set_crop_mode(self, enabled: bool) -> None:
         self._crop_mode = bool(enabled)
         self._crop_dragging = False
@@ -266,6 +455,7 @@ class _ImageGraphicsView(QGraphicsView):
         self._using_fit_pixmap = False
         self._pixmap_item.setPixmap(pixmap)
         self._scene.setSceneRect(QRectF(pixmap.rect()))
+        self._sync_focus_point_overlay()
         self._fit_mode = True
         self.resetTransform()
         self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
@@ -299,6 +489,7 @@ class _ImageGraphicsView(QGraphicsView):
             self._scene.setSceneRect(QRectF(0.0, 0.0, logical_w, logical_h))
             self._using_fit_pixmap = False
             self._sync_crop_rect_overlay()
+            self._sync_focus_point_overlay()
         return True
 
     def _render_crisp_fit_pixmap(self) -> None:
@@ -331,6 +522,7 @@ class _ImageGraphicsView(QGraphicsView):
             self._scene.setSceneRect(QRectF(0.0, 0.0, scaled_qimg.width() / dpr, scaled_qimg.height() / dpr))
             self._using_fit_pixmap = True
             self._sync_crop_rect_overlay()
+            self._sync_focus_point_overlay()
             self.resetTransform()
             self._zoom_factor = scaled_qimg.width() / float(orig_w)
             self.zoom_changed.emit(self._zoom_factor)
@@ -491,6 +683,8 @@ class LoupePreviewWidget(QWidget):
         self._current_path: str = ""
         self._base_info_text: str = ""
         self._full_res_cache: OrderedDict[str, QImage] = OrderedDict()
+        self._show_focus_points: bool = False
+        self._focus_point_cache: OrderedDict[str, FocusPointInfo | None] = OrderedDict()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -573,6 +767,36 @@ class LoupePreviewWidget(QWidget):
     def current_file_path(self) -> str:
         return self._current_path
 
+    def set_show_focus_points(self, enabled: bool) -> None:
+        self._show_focus_points = bool(enabled)
+        self.canvas.set_show_focus_points(self._show_focus_points)
+        if self._show_focus_points and self._current_path:
+            self._refresh_current_focus_points()
+        else:
+            self.canvas.set_focus_point_info(None)
+
+    def set_focus_point_style(self, style: str) -> None:
+        self.canvas.set_focus_point_style(style)
+
+    def set_focus_point_size(self, size: str) -> None:
+        self.canvas.set_focus_point_size(size)
+
+    def _refresh_current_focus_points(self) -> None:
+        if not self._show_focus_points or not self._current_path:
+            self.canvas.set_focus_point_info(None)
+            return
+        key = self._current_path
+        if key in self._focus_point_cache:
+            self._focus_point_cache.move_to_end(key)
+            info = self._focus_point_cache[key]
+        else:
+            info = extract_focus_points(key)
+            self._focus_point_cache[key] = info
+            self._focus_point_cache.move_to_end(key)
+            while len(self._focus_point_cache) > 64:
+                self._focus_point_cache.popitem(last=False)
+        self.canvas.set_focus_point_info(info)
+
     def _on_zoom_changed(self, factor: float) -> None:
         self.lbl_zoom.setText(f"{factor * 100:.0f}%")
 
@@ -594,6 +818,7 @@ class LoupePreviewWidget(QWidget):
         self._current_path = str(path)
         if prev_path != self._current_path:
             self.canvas.clear_crop_region()
+        self._refresh_current_focus_points()
 
         if self._active_worker is not None:
             self._active_worker.cancel()

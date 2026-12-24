@@ -1054,9 +1054,106 @@ class RippleGridDelegate(QStyledItemDelegate):
         if vp is not None:
             vp.update()
 
+    def sizeHint(self, option: QStyleOptionViewItem, index):  # noqa: N802
+        gs = self._view.gridSize()
+        if gs.isValid() and gs.width() > 0 and gs.height() > 0:
+            return gs
+        return super().sizeHint(option, index)
+
+    def _paint_centered_card(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        """Paint self-contained Field Guide card strictly centered inside cell rect with exact 4-side symmetry."""
+        from PySide6.QtWidgets import QStyle
+
+        is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+
+        # Ultra-fast direct-paint path for virtualized Field Guide & Regional species models
+        # (pre-baked 1:1 native-DPR card plates + async background cover decoder + 0 disk stat)
+        model = index.model()
+        fast_spec_fn = getattr(model, "fast_card_spec", None) if model is not None else None
+        if fast_spec_fn is not None:
+            spec = fast_spec_fn(index.row())
+            if spec is not None:
+                from bird_gallery.gui.field_guide_renderer import paint_specimen_card_fast
+
+                card, cover_path, cover_loader = spec
+                icon_sz = self._view.iconSize()
+                card_w = icon_sz.width() if icon_sz.width() > 0 else option.rect.width()
+                card_h = icon_sz.height() if icon_sz.height() > 0 else option.rect.height()
+                paint_specimen_card_fast(
+                    painter,
+                    option.rect,
+                    card_w,
+                    card_h,
+                    card,
+                    row=index.row(),
+                    cover_path=cover_path,
+                    cover_loader=cover_loader,
+                    is_hovered=is_hovered,
+                    is_selected=is_selected,
+                )
+                return
+
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        text = index.data(Qt.ItemDataRole.DisplayRole)
+        if not isinstance(icon, QIcon) or icon.isNull() or (isinstance(text, str) and text):
+            super().paint(painter, option, index)
+            return
+
+        icon_sz = self._view.iconSize()
+        card_w = float(icon_sz.width() if icon_sz.width() > 0 else option.rect.width())
+        card_h = float(icon_sz.height() if icon_sz.height() > 0 else option.rect.height())
+        cx = option.rect.x() + (option.rect.width() - card_w) * 0.5
+        cy = option.rect.y() + (option.rect.height() - card_h) * 0.5
+        card_rect = QRectF(cx, cy, card_w, card_h)
+
+        from bird_gallery.gui.theme import get_active_theme
+
+        tok = get_active_theme()
+        radius = 11.0 if tok.is_nordic else 9.0
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        # Subtle floating elevation shadow beneath card (stronger on hover)
+        sh_alpha = (38 if is_hovered else 20) if not tok.is_dark else (58 if is_hovered else 34)
+        sh_y = 3.0 if is_hovered else 2.0
+        sh_path = QPainterPath()
+        sh_path.addRoundedRect(card_rect.translated(0.0, sh_y), radius, radius)
+        painter.fillPath(sh_path, QColor(12, 20, 16, sh_alpha))
+
+        # Draw crisp 2x supersampled HiDPI QIcon pixmap centered with zero Qt IconMode drift
+        from PySide6.QtCore import QSize
+
+        req_sz = QSize(int(round(card_w)), int(round(card_h)))
+        try:
+            pm = icon.pixmap(req_sz, 2.0)
+        except TypeError:
+            pm = icon.pixmap(req_sz)
+        painter.drawPixmap(card_rect.toRect(), pm)
+
+        # Clean outer state ring (hover / selected) directly on the single card edge
+        if is_selected:
+            ring_path = QPainterPath()
+            ring_path.addRoundedRect(card_rect.adjusted(0.8, 0.8, -0.8, -0.8), radius, radius)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(tok.selection_ring or tok.primary), 2.0))
+            painter.drawPath(ring_path)
+        elif is_hovered:
+            ring_path = QPainterPath()
+            ring_path.addRoundedRect(card_rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+            hov_c = QColor(tok.primary)
+            hov_c.setAlpha(155)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(hov_c, 1.4))
+            painter.drawPath(ring_path)
+
+        painter.restore()
+
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
         if not self._active:
-            super().paint(painter, option, index)
+            self._paint_centered_card(painter, option, index)
             return
         cell_w = max(48, option.rect.width())
         cell_h = max(48, option.rect.height())
@@ -1070,5 +1167,5 @@ class RippleGridDelegate(QStyledItemDelegate):
         painter.save()
         painter.setOpacity(eased)
         painter.translate(0.0, (1.0 - eased) * 7.0)
-        super().paint(painter, option, index)
+        self._paint_centered_card(painter, option, index)
         painter.restore()

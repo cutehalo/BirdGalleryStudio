@@ -87,7 +87,7 @@ def test_ui_beautification_controls_icons_zen_plaque_and_guide(tmp_path: Path) -
         assert win.navigator.isHidden() is False
         assert win.inspector.isHidden() is False
 
-        # Editorial Field Guide card renders both lit & unlit cleanly
+        # Museum Specimen Field Guide card renders at 2x HiDPI with exact logical size
         lit_pix = render_species_guide_pixmap(
             img_p,
             width=210,
@@ -98,7 +98,9 @@ def test_ui_beautification_controls_icons_zen_plaque_and_guide(tmp_path: Path) -
             scientific_name="Alcedo atthis",
             family_cn="翠鸟科",
         )
-        assert lit_pix.width() == 210 and lit_pix.height() == 166
+        logical_sz = lit_pix.deviceIndependentSize()
+        assert round(logical_sz.width()) == 210 and round(logical_sz.height()) == 166
+        assert lit_pix.devicePixelRatio() >= 1.0
         win._switch_center_mode(2)
         assert "目" in win.field_guide_view.lbl_kpi_orders.text()
     finally:

@@ -85,12 +85,15 @@ def generate_app_icons() -> Path:
         master = _render_icon_image(512)
 
     img256 = master.resize((256, 256), Image.Resampling.LANCZOS)
+    # Use classic Windows 32-bit DIB BMP format inside .ico (not PNG-compressed small entries)
+    # so Windows 11 Taskbar & Explorer always render 16/24/32/48px icons crisply without blanking.
     img256.save(
         ICON_ICO_PATH,
         format="ICO",
-        sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)],
+        bitmap_format="bmp",
+        sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (24, 24), (16, 16)],
     )
-    print(f"[icon] Generated {ICON_ICO_PATH}")
+    print(f"[icon] Generated Windows-native BMP ICO: {ICON_ICO_PATH}")
 
     if sys.platform == "darwin":
         try:
@@ -326,6 +329,14 @@ def build() -> None:
             raise FileNotFoundError(f"Expected Windows executable was not created: {exe_path}")
         total_bytes = sum(f.stat().st_size for f in bundle_dir.rglob("*") if f.is_file())
         print(f"[done] Built {exe_path} (folder total: {total_bytes / (1024 * 1024):.1f} MB)")
+
+        # Ask Windows Shell to refresh cached .exe icons immediately after rebuilding in-place
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
 
         old_cn_exe = DIST_DIR / "鸟羽集.exe"
         if old_cn_exe.exists():

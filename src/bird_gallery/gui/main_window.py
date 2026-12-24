@@ -106,6 +106,15 @@ from bird_gallery.gui.workers import (
     ThumbnailStreamWorker,
     WorkerTracker,
 )
+from bird_gallery.focus_point import (
+    FOCUS_POINT_SIZE_SETTING_KEY,
+    FOCUS_POINT_STYLE_SETTING_KEY,
+    FOCUS_SIZE_SMALL,
+    FOCUS_STYLE_AUTO,
+    SHOW_FOCUS_POINT_SETTING_KEY,
+    normalize_focus_point_size,
+    normalize_focus_point_style,
+)
 from bird_gallery.models import FilterQuery, PhotoRecord, ScanSummary
 from bird_gallery.repository import PhotoRepositoryService, is_path_inside_dir
 from bird_gallery.stacking import (
@@ -333,6 +342,13 @@ class MainWindow(QMainWindow):
         except ValueError:
             raw_gap = DEFAULT_BURST_GAP_MS
         self._burst_gap_ms: int = max(300, min(5000, raw_gap))
+        self._show_focus_point: bool = self.db.get_setting(SHOW_FOCUS_POINT_SETTING_KEY, "0") == "1"
+        self._focus_point_style: str = normalize_focus_point_style(
+            self.db.get_setting(FOCUS_POINT_STYLE_SETTING_KEY, FOCUS_STYLE_AUTO)
+        )
+        self._focus_point_size: str = normalize_focus_point_size(
+            self.db.get_setting(FOCUS_POINT_SIZE_SETTING_KEY, FOCUS_SIZE_SMALL)
+        )
         self._auto_check_updates: bool = self.db.get_setting(AUTO_CHECK_UPDATES_KEY, "1") != "0"
         self._expanded_burst_ids: set[str] = set()
         self._zen_mode_active: bool = False
@@ -1006,6 +1022,9 @@ class MainWindow(QMainWindow):
         loupe_layout.setSpacing(0)
 
         self.loupe_widget = LoupePreviewWidget()
+        self.loupe_widget.set_focus_point_style(self._focus_point_style)
+        self.loupe_widget.set_focus_point_size(self._focus_point_size)
+        self.loupe_widget.set_show_focus_points(self._show_focus_point)
         self.loupe_widget.back_to_grid_requested.connect(lambda: self._switch_center_mode(0))
         self.loupe_widget.prev_requested.connect(lambda: self._step_photo(-1))
         self.loupe_widget.next_requested.connect(lambda: self._step_photo(1))
@@ -1625,6 +1644,9 @@ class MainWindow(QMainWindow):
             ui_mode=self._ui_mode,
             ui_style_preset=cur_preset,
             taxonomy_standard=self._taxonomy_standard,
+            show_focus_point=self._show_focus_point,
+            focus_point_style=self._focus_point_style,
+            focus_point_size=self._focus_point_size,
             auto_check_updates=self._auto_check_updates,
             skipped_update_tag=self.db.get_setting(UPDATE_SKIPPED_TAG_KEY, ""),
             ai_model_data_dir=self.db_path.parent,
@@ -1634,6 +1656,9 @@ class MainWindow(QMainWindow):
             on_select_theme=lambda skin, mode: self.set_ui_theme(skin=skin, mode=mode),
             on_select_ui_style_preset=self.set_ui_style_preset,
             on_select_taxonomy_standard=self.set_taxonomy_display_standard,
+            on_toggle_show_focus_point=self.set_show_focus_point_enabled,
+            on_select_focus_point_style=self.set_focus_point_style,
+            on_select_focus_point_size=self.set_focus_point_size,
             on_toggle_auto_check_updates=self.set_auto_check_updates_enabled,
             on_clear_skipped_update=self.clear_skipped_update_version,
             on_update_check_result=lambda res: self.handle_update_check_result(
@@ -1641,6 +1666,30 @@ class MainWindow(QMainWindow):
             ),
             on_ai_model_changed=self._on_ai_model_changed,
         )
+
+    def set_show_focus_point_enabled(self, enabled: bool) -> None:
+        """Toggle camera AF focus-point overlay in the Loupe viewer and persist to DB settings."""
+        self._show_focus_point = bool(enabled)
+        self.db.set_setting(SHOW_FOCUS_POINT_SETTING_KEY, "1" if self._show_focus_point else "0")
+        self.loupe_widget.set_show_focus_points(self._show_focus_point)
+        self._notify_toast(
+            "✓ 已开启查看界面相机对焦点显示" if self._show_focus_point else "已关闭查看界面相机对焦点显示",
+            duration_ms=1600,
+        )
+
+    def set_focus_point_style(self, style: str) -> None:
+        """Switch Loupe AF focus-box style ('auto' / 'sony' / 'nikon' / 'canon')."""
+        norm = normalize_focus_point_style(style)
+        self._focus_point_style = norm
+        self.db.set_setting(FOCUS_POINT_STYLE_SETTING_KEY, norm)
+        self.loupe_widget.set_focus_point_style(norm)
+
+    def set_focus_point_size(self, size: str) -> None:
+        """Switch Loupe AF focus-box size ('small' / 'medium' / 'large')."""
+        norm = normalize_focus_point_size(size)
+        self._focus_point_size = norm
+        self.db.set_setting(FOCUS_POINT_SIZE_SETTING_KEY, norm)
+        self.loupe_widget.set_focus_point_size(norm)
 
     def set_taxonomy_display_standard(self, standard: str) -> None:
         """Switch bird species naming standard ('avilist' vs 'zheng4') across Field Guide, Sidebar, Grid & Inspector."""
