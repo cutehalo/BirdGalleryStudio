@@ -4,6 +4,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS Apple Silicon runner image"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - macos-latest
 
 permissions:
   contents: write
@@ -11,12 +21,12 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch_label }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.runner || matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
+          - runner: macos-15
             arch_label: arm64
             asset_suffix: macos-arm64
 
