@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES_DIR = ROOT / "releases"
-VERSION = "v1.2"
+VERSION = "v1.3"
 
 EXCLUDE_DIRS = {
     ".git",

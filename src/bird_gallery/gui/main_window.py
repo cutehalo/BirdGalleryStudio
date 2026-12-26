@@ -50,17 +50,36 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from bird_gallery.birdtrace_ai import BirdTraceInferenceResult, is_birdtrace_installed
 from bird_gallery.catalog import CatalogService
 from bird_gallery.checklists import PersonalChecklistService
 from bird_gallery.config import EngineConfig
 from bird_gallery.db import GalleryDatabase
 from bird_gallery.ebird import EBirdLocationService
 from bird_gallery.exporter import ArchiveExporter
+from bird_gallery.focus_eval import (
+    FocusEvalResult,
+    PairedFocusJob,
+    VERDICT_MARGINAL,
+    VERDICT_NO_BIRD,
+    VERDICT_OUT_OF_FOCUS,
+    VERDICT_SHARP,
+    find_sibling_pair_paths,
+    norm_photo_key,
+    plan_paired_focus_jobs,
+    reclassify_result,
+)
 from bird_gallery.gui.archive_import_dialog import ArchiveImportDialog
+from bird_gallery.gui.auto_species_dialog import (
+    AutoSpeciesReviewDialog,
+    SessionAutoSpeciesEntry,
+    bind_species_entry_to_path,
+)
 from bird_gallery.gui.birding_export_dialog import BirdingRecordExportDialog
 from bird_gallery.gui.checklist_dialog import ChecklistManagerDialog
 from bird_gallery.gui.compare_dialog import ComparePhotosDialog
 from bird_gallery.gui.field_guide_view import FieldGuideView
+from bird_gallery.gui.focus_dialog import FocusBatchDetectWorker, FocusDetectConfigDialog
 from bird_gallery.gui.footprint_report_dialog import FootprintReportDialog
 from bird_gallery.gui.icons import clear_icon_cache, get_svg_icon
 from bird_gallery.gui.inspector_panel import InspectorPanel
@@ -358,6 +377,18 @@ class MainWindow(QMainWindow):
         self._disk_preview_mode = False
         self._disk_preview_folder: str = ""
         self._raw_disk_records: list[PhotoRecord] = []
+
+        # Session-only ephemeral Focus Detection state (in-memory only, never persisted to DB!)
+        self._focus_results: dict[str, FocusEvalResult] = {}
+        self._focus_filter: str = "all"  # "all" | "sharp" | "marginal" | "out_of_focus" | "no_bird"
+        self._focus_show_loupe_overlay: bool = True
+        self._focus_model_key: str = "yolo11s-seg"
+        self._focus_raw_mode: str = "fast"
+        self._focus_sharp_threshold: float = 60.0
+        self._focus_blur_threshold: float = 45.0
+        self._active_focus_worker: FocusBatchDetectWorker | None = None
+        self._last_unfiltered_records: list[PhotoRecord] = []
+        self._session_ai_results: dict[str, SessionAutoSpeciesEntry] = {}
         self._raw_disk_total_count: int = 0
         self._thumb_size = 176
 
@@ -944,8 +975,101 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self.lbl_view_header)
         header_layout.addStretch(1)
 
+        self.btn_focus_detect = QPushButton("🎯 对焦检测")
+        self.btn_focus_detect.setObjectName("SubHeaderToggleBtn")
+        self.btn_focus_detect.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_focus_detect.setToolTip(
+            "手动配置模型与阈值，对当前网格照片运行本次整理临时对焦检测（同名 JPG+RAW 自动合并绑定，关闭软件不保留）"
+        )
+        self.btn_focus_detect.clicked.connect(self.open_focus_detect_dialog)
+        header_layout.addWidget(self.btn_focus_detect)
+
+        self.btn_auto_species_id = QPushButton("🦜 自动识鸟")
+        self.btn_auto_species_id.setObjectName("SubHeaderToggleBtn")
+        self.btn_auto_species_id.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_auto_species_id.setToolTip(
+            "融合鸟主体侦测 + BirdTrace 鸟种识别：先定位鸟体选区再识鸟，按概率筛查确认后填入；识别结果在查看页同步显示"
+        )
+        self.btn_auto_species_id.clicked.connect(self.open_auto_species_id_dialog)
+        header_layout.addWidget(self.btn_auto_species_id)
+
         header_layout.addWidget(self.lbl_view_count)
         center_layout.addWidget(header_bar)
+
+        # Session-only Focus Detection Filter & Progress Bar (hidden until user starts detection in Grid)
+        self.focus_filter_bar = QFrame()
+        self.focus_filter_bar.setObjectName("FocusFilterBar")
+        self.focus_filter_bar.setFixedHeight(38)
+        self.focus_filter_bar.setVisible(False)
+        ff_layout = QHBoxLayout(self.focus_filter_bar)
+        ff_layout.setContentsMargins(14, 0, 14, 0)
+        ff_layout.setSpacing(6)
+
+        self._focus_filter_group = QButtonGroup(self)
+        self._focus_filter_group.setExclusive(True)
+        self.btn_focus_filter_all = QPushButton("全部")
+        self.btn_focus_filter_all.setObjectName("FocusFilterAll")
+        self.btn_focus_filter_sharp = QPushButton("🟢 合焦 0")
+        self.btn_focus_filter_sharp.setObjectName("FocusFilterSharp")
+        self.btn_focus_filter_marginal = QPushButton("🟡 临界 0")
+        self.btn_focus_filter_marginal.setObjectName("FocusFilterMarginal")
+        self.btn_focus_filter_oof = QPushButton("🔴 脱焦 0")
+        self.btn_focus_filter_oof.setObjectName("FocusFilterOof")
+        self.btn_focus_filter_nobird = QPushButton("⚪ 无鸟 0")
+        self.btn_focus_filter_nobird.setObjectName("FocusFilterNoBird")
+
+        for f_btn, f_key in (
+            (self.btn_focus_filter_all, "all"),
+            (self.btn_focus_filter_sharp, VERDICT_SHARP),
+            (self.btn_focus_filter_marginal, VERDICT_MARGINAL),
+            (self.btn_focus_filter_oof, VERDICT_OUT_OF_FOCUS),
+            (self.btn_focus_filter_nobird, VERDICT_NO_BIRD),
+        ):
+            f_btn.setCheckable(True)
+            f_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            f_btn.setProperty("focus_filter_key", f_key)
+            if f_key == "all":
+                f_btn.setChecked(True)
+            self._focus_filter_group.addButton(f_btn)
+            ff_layout.addWidget(f_btn)
+        self._focus_filter_group.buttonClicked.connect(
+            lambda b: self._set_focus_filter(str(b.property("focus_filter_key") or "all"))
+        )
+
+        self.lbl_focus_summary = QLabel("")
+        self.lbl_focus_summary.setObjectName("MutedHintLabel")
+        ff_layout.addWidget(self.lbl_focus_summary)
+        ff_layout.addStretch(1)
+
+        self.focus_progress = QProgressBar()
+        self.focus_progress.setFixedWidth(120)
+        self.focus_progress.setFixedHeight(10)
+        self.focus_progress.setTextVisible(False)
+        self.focus_progress.setVisible(False)
+        ff_layout.addWidget(self.focus_progress)
+
+        self.btn_focus_stop = QPushButton("停止")
+        self.btn_focus_stop.setObjectName("CompactActionBtn")
+        self.btn_focus_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_focus_stop.setVisible(False)
+        self.btn_focus_stop.clicked.connect(self._stop_focus_batch)
+        ff_layout.addWidget(self.btn_focus_stop)
+
+        self.btn_focus_reconfig = QPushButton("⚙ 调参/重测")
+        self.btn_focus_reconfig.setObjectName("CompactActionBtn")
+        self.btn_focus_reconfig.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_focus_reconfig.setToolTip("调整合焦/脱焦阈值（立即生效）或切换模型重新检测")
+        self.btn_focus_reconfig.clicked.connect(self.open_focus_detect_dialog)
+        ff_layout.addWidget(self.btn_focus_reconfig)
+
+        self.btn_focus_clear = QPushButton("✕ 清除")
+        self.btn_focus_clear.setObjectName("CompactActionBtn")
+        self.btn_focus_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_focus_clear.setToolTip("清除本次临时对焦检测结果并恢复默认边框")
+        self.btn_focus_clear.clicked.connect(self._clear_focus_results)
+        ff_layout.addWidget(self.btn_focus_clear)
+
+        center_layout.addWidget(self.focus_filter_bar)
 
         # Species-only Tag Filter Bar (hidden outside species classification views)
         self.species_tag_bar = QFrame()
@@ -1025,10 +1149,14 @@ class MainWindow(QMainWindow):
         self.loupe_widget.set_focus_point_style(self._focus_point_style)
         self.loupe_widget.set_focus_point_size(self._focus_point_size)
         self.loupe_widget.set_show_focus_points(self._show_focus_point)
+        self.loupe_widget.set_show_focus_eval_overlay(self._focus_show_loupe_overlay)
         self.loupe_widget.back_to_grid_requested.connect(lambda: self._switch_center_mode(0))
         self.loupe_widget.prev_requested.connect(lambda: self._step_photo(-1))
         self.loupe_widget.next_requested.connect(lambda: self._step_photo(1))
         self.loupe_widget.edit_tags_requested.connect(lambda: self.open_photo_tags_dialog(from_filmstrip=True))
+        self.loupe_widget.focus_points_toggled.connect(self.set_show_focus_point_enabled)
+        self.loupe_widget.focus_overlay_toggled.connect(self._on_loupe_focus_overlay_toggled)
+        self.loupe_widget.evaluate_current_focus_requested.connect(self._evaluate_current_loupe_photo)
         loupe_layout.addWidget(self.loupe_widget, 1)
 
         self._filmstrip_model = PhotoGalleryModel(
@@ -1100,6 +1228,10 @@ class MainWindow(QMainWindow):
         )
         self.loupe_widget.ai_crop_region_finished.connect(
             lambda box: self.inspector.set_ai_crop_region(box, auto_identify=True)
+        )
+        self.inspector.set_session_ai_hooks(
+            self._get_session_ai_result,
+            self._save_manual_loupe_ai_result,
         )
         splitter.addWidget(self.inspector)
 
@@ -1240,6 +1372,9 @@ class MainWindow(QMainWindow):
         self.inspector._apply_pick_flag(flag)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._stop_focus_batch(silent=True)
+        self._focus_results.clear()
+        self._session_ai_results.clear()
         if hasattr(self, "_burst_backfill_timer"):
             self._burst_backfill_timer.stop()
         if hasattr(self, "_scrub_prefetch_timer"):
@@ -1489,6 +1624,7 @@ class MainWindow(QMainWindow):
             self.loupe_widget.set_ai_crop_mode(False)
         self.inspector.set_loupe_mode(mode_idx == 1)
         self._sync_species_tag_bar_visibility()
+        self._sync_focus_ui_visibility()
 
     def _on_nav_filter_selected(self, query: FilterQuery, title: str) -> None:
         self._disk_preview_mode = False
@@ -2183,11 +2319,14 @@ class MainWindow(QMainWindow):
             self._sync_species_tag_bar_visibility()
             raw_records = self.db.query_photos(effective_query)
 
-        pair_count, burst_count = self._apply_photo_stacks(raw_records)
+        self._last_unfiltered_records = list(raw_records)
+        filtered_records = self._apply_focus_filter_to_records(raw_records)
+        pair_count, burst_count = self._apply_photo_stacks(filtered_records)
         self.lbl_view_header.setText(self._current_view_title)
         self.lbl_view_count.setText(
-            self._format_view_count_text(len(self._current_photos), len(raw_records), pair_count, burst_count)
+            self._format_view_count_text(len(self._current_photos), len(filtered_records), pair_count, burst_count)
         )
+        self._refresh_focus_filter_bar()
         self._populate_grid_items(
             preserve_selection=(explicit_selected_paths is None),
             explicit_selected_ids=prev_selected_ids,
@@ -2210,6 +2349,9 @@ class MainWindow(QMainWindow):
         burst_collapsed = bool(st.is_burst_stack) if st is not None else False
         burst_expanded = bool(st.is_expanded and st.burst_count > 1) if st is not None else False
         burst_total = int(st.burst_count) if st is not None else 0
+        fres = self._get_focus_result(photo.file_path)
+        f_verdict = fres.verdict if fres is not None else ""
+        f_badge = fres.compact_card_badge if fres is not None else ""
         if qimg is None:
             pkey = (
                 self._thumb_size,
@@ -2223,6 +2365,8 @@ class MainWindow(QMainWindow):
                 burst_expanded,
                 burst_total > 12,
                 False,
+                f_verdict,
+                f_badge,
             )
             cached = self._placeholder_cache.get(pkey)
             if cached is not None:
@@ -2241,6 +2385,8 @@ class MainWindow(QMainWindow):
                 burst_total=burst_total,
                 crop_fill=False,
                 placeholder_text="加载预览…",
+                focus_verdict=f_verdict,
+                focus_badge=f_badge,
             )
             icon = QIcon(pix)
             self._placeholder_cache[pkey] = icon
@@ -2259,6 +2405,8 @@ class MainWindow(QMainWindow):
             burst_expanded=burst_expanded,
             burst_total=burst_total,
             crop_fill=False,
+            focus_verdict=f_verdict,
+            focus_badge=f_badge,
         )
         return QIcon(pix)
 
@@ -2476,6 +2624,9 @@ class MainWindow(QMainWindow):
             )
             return QIcon(pix)
 
+        fres = self._get_focus_result(photo.file_path)
+        f_verdict = fres.verdict if fres is not None else ""
+        f_badge = fres.compact_card_badge if fres is not None else ""
         ckey = (
             photo.file_path,
             self._thumb_size,
@@ -2488,6 +2639,8 @@ class MainWindow(QMainWindow):
             burst_collapsed,
             burst_expanded,
             False,
+            f_verdict,
+            f_badge,
         )
         cached = self._card_icon_cache.get(ckey)
         if cached is not None:
@@ -2522,7 +2675,13 @@ class MainWindow(QMainWindow):
             else:
                 burst_tip = f"\n连拍组展开中: 第 {st.burst_index}/{st.burst_count} 张（{src_label} · 按 S 收起）"
         tag_tip = f"\n标签: {' · '.join(photo.tags)}" if photo.tags else ""
-        return f"{photo.file_name}\n鸟种: {sp_tip}\n日期: {photo.taken_date or '-'}{loc_tip}{tag_tip}{burst_tip}"
+        fres = self._get_focus_result(photo.file_path)
+        focus_tip = (
+            f"\n对焦检测: {fres.verdict_label} ({fres.bird_sharpness:.1f}分) · {fres.reason}"
+            if fres is not None
+            else ""
+        )
+        return f"{photo.file_name}\n鸟种: {sp_tip}\n日期: {photo.taken_date or '-'}{loc_tip}{tag_tip}{burst_tip}{focus_tip}"
 
     def _populate_grid_items(
         self,
@@ -2730,7 +2889,9 @@ class MainWindow(QMainWindow):
             finally:
                 self._syncing_selection = False
             self.inspector.set_selected_photos([self._current_photos[row]])
-        self.loupe_widget.display_photo_record(self._current_photos[row])
+        photo = self._current_photos[row]
+        self.loupe_widget.display_photo_record(photo)
+        self._sync_loupe_focus_eval(photo)
 
     def _shortcut_delete_photos(self) -> None:
         if self._focus_in_text_editor():
@@ -2943,10 +3104,12 @@ class MainWindow(QMainWindow):
 
     def _refresh_loupe_from_selection(self) -> None:
         selected = self._get_selected_photos()
-        if selected:
-            self.loupe_widget.display_photo_record(selected[0])
-        elif self._current_photos:
-            self.loupe_widget.display_photo_record(self._current_photos[0])
+        target = selected[0] if selected else (self._current_photos[0] if self._current_photos else None)
+        if target is not None:
+            self.loupe_widget.display_photo_record(target)
+            self._sync_loupe_focus_eval(target)
+        else:
+            self.loupe_widget.set_focus_eval_result(None)
 
     def _step_photo(self, delta: int) -> None:
         if self._focus_in_text_editor() or not self._current_photos:
@@ -3183,16 +3346,19 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Rebuild stacks & grid in Disk Preview Mode synchronously from RAM cache (0ms, zero disk rescan)."""
         records = self._raw_disk_records
-        total_count = max(len(records), self._raw_disk_total_count)
-        pair_count, burst_count = self._apply_photo_stacks(records)
+        self._last_unfiltered_records = list(records)
+        filtered = self._apply_focus_filter_to_records(records)
+        total_count = max(len(filtered), self._raw_disk_total_count) if self._focus_filter == "all" else len(filtered)
+        pair_count, burst_count = self._apply_photo_stacks(filtered)
         if pair_count > 0 or burst_count > 0:
             self.lbl_view_count.setText(
                 self._format_view_count_text(len(self._current_photos), total_count, pair_count, burst_count)
             )
-        elif total_count > len(records):
-            self.lbl_view_count.setText(f"显示前 {len(records)} / 共 {total_count} 张")
+        elif total_count > len(filtered):
+            self.lbl_view_count.setText(f"显示前 {len(filtered)} / 共 {total_count} 张")
         else:
-            self.lbl_view_count.setText(f"共 {len(records)} 张")
+            self.lbl_view_count.setText(f"共 {len(filtered)} 张")
+        self._refresh_focus_filter_bar()
         self._populate_grid_items(
             preserve_selection=preserve_selection,
             explicit_selected_paths=explicit_selected_paths,
@@ -4036,3 +4202,432 @@ class MainWindow(QMainWindow):
             f"成功导出：{report.exported} 张\n"
             f"目标位置：{report.output_dir}",
         )
+
+    # ---------------- Session-only Focus Detection (Grid + Loupe, Ephemeral) ----------------
+
+    def _get_focus_result(self, file_path: str | None) -> FocusEvalResult | None:
+        if not file_path or not self._focus_results:
+            return None
+        return self._focus_results.get(norm_photo_key(file_path))
+
+    def _sync_loupe_focus_eval(self, photo: PhotoRecord | None) -> None:
+        if not hasattr(self, "loupe_widget"):
+            return
+        res = self._get_focus_result(photo.file_path) if photo is not None else None
+        self.loupe_widget.set_focus_eval_result(res)
+
+    def _on_loupe_focus_overlay_toggled(self, enabled: bool) -> None:
+        self._focus_show_loupe_overlay = bool(enabled)
+
+    def _view_focus_counts(self) -> tuple[int, int, int, int, int, int]:
+        """Return (total_view, evaluated, sharp, marginal, out_of_focus, no_bird) for the current Grid view."""
+        records = self._last_unfiltered_records or self._current_photos
+        n_total = len(records)
+        n_eval = n_sharp = n_marg = n_oof = n_nobird = 0
+        for rec in records:
+            res = self._get_focus_result(rec.file_path)
+            if res is None:
+                continue
+            n_eval += 1
+            if res.verdict == VERDICT_SHARP:
+                n_sharp += 1
+            elif res.verdict == VERDICT_MARGINAL:
+                n_marg += 1
+            elif res.verdict == VERDICT_OUT_OF_FOCUS:
+                n_oof += 1
+            elif res.verdict == VERDICT_NO_BIRD:
+                n_nobird += 1
+        return n_total, n_eval, n_sharp, n_marg, n_oof, n_nobird
+
+    def _sync_focus_ui_visibility(self) -> None:
+        in_grid = self.center_stack.currentIndex() == 0
+        if hasattr(self, "btn_focus_detect"):
+            self.btn_focus_detect.setVisible(in_grid)
+        if hasattr(self, "btn_auto_species_id"):
+            self.btn_auto_species_id.setVisible(in_grid)
+        if hasattr(self, "focus_filter_bar"):
+            running = self._active_focus_worker is not None and self._active_focus_worker.isRunning()
+            _tot, n_eval, *_ = self._view_focus_counts()
+            self.focus_filter_bar.setVisible(in_grid and (running or n_eval > 0))
+
+    def _refresh_focus_filter_bar(self) -> None:
+        if not hasattr(self, "focus_filter_bar"):
+            return
+        n_total, n_eval, n_sharp, n_marg, n_oof, n_nobird = self._view_focus_counts()
+        running = self._active_focus_worker is not None and self._active_focus_worker.isRunning()
+
+        self.btn_focus_filter_all.setText(f"全部 ({n_total})")
+        self.btn_focus_filter_sharp.setText(f"🟢 合焦 ({n_sharp})")
+        self.btn_focus_filter_marginal.setText(f"🟡 临界 ({n_marg})")
+        self.btn_focus_filter_oof.setText(f"🔴 脱焦 ({n_oof})")
+        self.btn_focus_filter_nobird.setText(f"⚪ 无鸟 ({n_nobird})")
+
+        for btn in self._focus_filter_group.buttons():
+            if str(btn.property("focus_filter_key") or "all") == self._focus_filter:
+                btn.setChecked(True)
+                break
+
+        if not running:
+            with_bird = n_sharp + n_marg + n_oof
+            if with_bird > 0:
+                rate = (n_sharp / with_bird) * 100.0
+                self.lbl_focus_summary.setText(f"合焦率 {rate:.1f}%（已测 {n_eval}/{n_total} · 临时结果）")
+            elif n_eval > 0:
+                self.lbl_focus_summary.setText(f"已测 {n_eval}/{n_total} 张（临时结果）")
+            else:
+                self.lbl_focus_summary.setText("")
+
+        self.focus_progress.setVisible(running)
+        self.btn_focus_stop.setVisible(running)
+        self.btn_focus_reconfig.setEnabled(not running)
+        self._sync_focus_ui_visibility()
+
+    def _apply_focus_filter_to_records(self, records: list[PhotoRecord]) -> list[PhotoRecord]:
+        if self._focus_filter == "all":
+            return records
+        # If current view has zero session focus results at all (e.g. switched folder), auto-reset filter to 'all'
+        has_any = any(self._get_focus_result(r.file_path) is not None for r in records)
+        if not has_any:
+            self._focus_filter = "all"
+            return records
+        return [
+            r
+            for r in records
+            if (res := self._get_focus_result(r.file_path)) is not None and res.verdict == self._focus_filter
+        ]
+
+    def _set_focus_filter(self, filter_key: str) -> None:
+        if filter_key not in ("all", VERDICT_SHARP, VERDICT_MARGINAL, VERDICT_OUT_OF_FOCUS, VERDICT_NO_BIRD):
+            filter_key = "all"
+        if filter_key == self._focus_filter:
+            return
+        self._focus_filter = filter_key
+        if self._disk_preview_mode:
+            self._rebuild_disk_preview_from_cache(preserve_selection=True)
+        else:
+            self._reload_grid()
+
+    def open_focus_detect_dialog(self) -> None:
+        """Open manual Focus Detection parameter dialog (Grid mode), then start or reclassify."""
+        if self._active_focus_worker is not None and self._active_focus_worker.isRunning():
+            self._notify_toast("对焦检测正在后台运行中，可点击筛选栏「停止」中止")
+            return
+
+        all_recs = self._last_unfiltered_records or self._current_photos
+        all_paths = [r.file_path for r in all_recs if r.file_path]
+        selected_paths = [r.file_path for r in self._get_selected_photos() if r.file_path]
+        if not all_paths:
+            QMessageBox.information(self, "暂无照片", "当前网格视图中没有可检测的照片，请先打开目录或导入照片。")
+            return
+
+        _tot, n_eval, *_ = self._view_focus_counts()
+        dlg = FocusDetectConfigDialog(
+            self,
+            all_paths=all_paths,
+            selected_paths=selected_paths,
+            data_dir=self.db_path.parent,
+            has_existing_results=(n_eval > 0),
+            model_key=self._focus_model_key,
+            raw_mode=self._focus_raw_mode,
+            sharp_threshold=self._focus_sharp_threshold,
+            blur_threshold=self._focus_blur_threshold,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.chosen_settings is None:
+            return
+
+        cfg = dlg.chosen_settings
+        self._focus_model_key = cfg.model_key
+        self._focus_raw_mode = cfg.raw_mode
+        self._focus_sharp_threshold = cfg.sharp_threshold
+        self._focus_blur_threshold = cfg.blur_threshold
+
+        if cfg.action == "reclassify_only":
+            for res in self._focus_results.values():
+                reclassify_result(
+                    res,
+                    sharp_threshold=self._focus_sharp_threshold,
+                    blur_threshold=self._focus_blur_threshold,
+                )
+            self._card_icon_cache.clear()
+            self._placeholder_cache.clear()
+            if self._focus_filter != "all":
+                if self._disk_preview_mode:
+                    self._rebuild_disk_preview_from_cache(preserve_selection=True)
+                else:
+                    self._reload_grid()
+            else:
+                self._grid_model.notify_all_icons_changed()
+                self._filmstrip_model.notify_all_icons_changed()
+                self._refresh_focus_filter_bar()
+            cur_loupe_path = self.loupe_widget.current_file_path()
+            if cur_loupe_path:
+                self.loupe_widget.set_focus_eval_result(self._get_focus_result(cur_loupe_path))
+            self._notify_toast(
+                f"✓ 已按新阈值（合焦≥{self._focus_sharp_threshold:.0f} / 脱焦<{self._focus_blur_threshold:.0f}）即时重算分类"
+            )
+            return
+
+        target_paths = selected_paths if (cfg.scope == "selected" and selected_paths) else all_paths
+        jobs = plan_paired_focus_jobs(target_paths, raw_mode=self._focus_raw_mode)
+        if not jobs:
+            return
+        self._start_focus_worker(jobs)
+
+    def _evaluate_current_loupe_photo(self) -> None:
+        """Run on-demand ephemeral focus detection on the single active Loupe photo (+ sibling RAW/JPG)."""
+        if self._active_focus_worker is not None and self._active_focus_worker.isRunning():
+            self._notify_toast("已有对焦检测任务正在运行中，请稍候…")
+            return
+        cur_path = self.loupe_widget.current_file_path()
+        if not cur_path or not Path(cur_path).is_file():
+            return
+        cand_paths = [r.file_path for r in (self._last_unfiltered_records or self._current_photos)]
+        bound_paths, af_fallback = find_sibling_pair_paths(cur_path, cand_paths)
+        job = PairedFocusJob(
+            primary_path=cur_path,
+            bound_paths=tuple(bound_paths),
+            af_fallback_path=af_fallback,
+        )
+        self.loupe_widget.set_show_focus_eval_overlay(True)
+        self._focus_show_loupe_overlay = True
+        self._start_focus_worker([job], from_loupe=True)
+
+    def _start_focus_worker(self, jobs: list[PairedFocusJob], *, from_loupe: bool = False) -> None:
+        self._stop_focus_batch(silent=True)
+        worker = FocusBatchDetectWorker(
+            jobs,
+            model_key=self._focus_model_key,
+            raw_mode=self._focus_raw_mode,
+            sharp_threshold=self._focus_sharp_threshold,
+            blur_threshold=self._focus_blur_threshold,
+            data_dir=self.db_path.parent,
+            parent=self,
+        )
+        worker.progress.connect(self._on_focus_progress)
+        worker.status_text.connect(self._on_focus_status_text)
+        worker.pair_ready.connect(self._on_focus_pair_ready)
+        worker.finished_run.connect(lambda n, dt, c: self._on_focus_finished(n, dt, c, from_loupe=from_loupe))
+        worker.failed.connect(self._on_focus_failed)
+        self._active_focus_worker = worker
+        self.loupe_widget.set_focus_eval_busy(True)
+
+        self.focus_progress.setMaximum(max(1, len(jobs)))
+        self.focus_progress.setValue(0)
+        self.lbl_focus_summary.setText(f"准备检测 {len(jobs)} 组…")
+        self._refresh_focus_filter_bar()
+        worker.start()
+
+    def _stop_focus_batch(self, *, silent: bool = False) -> None:
+        w = self._active_focus_worker
+        if w is not None:
+            w.cancel()
+            if w.isRunning():
+                w.wait(2500)
+            self._active_focus_worker = None
+        if hasattr(self, "loupe_widget"):
+            self.loupe_widget.set_focus_eval_busy(False)
+        if not silent:
+            self._refresh_focus_filter_bar()
+            self._notify_toast("已停止对焦检测")
+
+    def _on_focus_progress(self, done: int, total: int, fname: str) -> None:
+        self.focus_progress.setMaximum(max(1, total))
+        self.focus_progress.setValue(done)
+        if done < total:
+            self.lbl_focus_summary.setText(f"检测中 ({done + 1}/{total})：{fname}")
+
+    def _on_focus_status_text(self, text: str) -> None:
+        self.lbl_focus_summary.setText(text)
+
+    def _on_focus_pair_ready(self, mapping: dict[str, FocusEvalResult]) -> None:
+        if not mapping:
+            return
+        self._focus_results.update(mapping)
+
+        # Invalidate cached grid icons only for the updated file paths
+        updated_keys = set(mapping.keys())
+        for ck in [k for k in self._card_icon_cache if norm_photo_key(k[0]) in updated_keys]:
+            self._card_icon_cache.pop(ck, None)
+
+        affected_rows = [
+            idx
+            for idx, p in enumerate(self._current_photos)
+            if norm_photo_key(p.file_path) in updated_keys
+        ]
+        if affected_rows:
+            self._grid_model.notify_rows_icon_changed(affected_rows)
+            if self.center_stack.currentIndex() == 1:
+                self._filmstrip_model.notify_rows_icon_changed(affected_rows)
+
+        cur_loupe_path = self.loupe_widget.current_file_path()
+        if cur_loupe_path and norm_photo_key(cur_loupe_path) in updated_keys:
+            self.loupe_widget.set_focus_eval_result(mapping[norm_photo_key(cur_loupe_path)])
+
+        self._refresh_focus_filter_bar()
+
+    def _on_focus_finished(self, bound_count: int, elapsed_s: float, cancelled: bool, *, from_loupe: bool = False) -> None:
+        self._active_focus_worker = None
+        self.loupe_widget.set_focus_eval_busy(False)
+        self._refresh_focus_filter_bar()
+        if self._focus_filter != "all":
+            if self._disk_preview_mode:
+                self._rebuild_disk_preview_from_cache(preserve_selection=True)
+            else:
+                self._reload_grid()
+        if cancelled:
+            self._notify_toast(f"已中止对焦检测（已完成 {bound_count} 张）")
+        elif from_loupe:
+            cur_p = self.loupe_widget.current_file_path()
+            res = self._get_focus_result(cur_p)
+            if res is not None:
+                self._notify_toast(f"✓ 对焦检测：{res.verdict_label}（{res.bird_sharpness:.1f}分）")
+        elif bound_count > 0:
+            self._notify_toast(f"✓ 对焦检测完成：{bound_count} 张照片已标记（耗时 {elapsed_s:.1f}s，关闭软件自动清除）")
+
+    def _on_focus_failed(self, err_msg: str) -> None:
+        self._active_focus_worker = None
+        self.loupe_widget.set_focus_eval_busy(False)
+        self._refresh_focus_filter_bar()
+        QMessageBox.warning(self, "对焦检测失败", f"对焦检测未能完成：\n{err_msg}")
+
+    def _clear_focus_results(self) -> None:
+        """Clear all ephemeral session focus detection results & reset Grid/Loupe visuals."""
+        self._stop_focus_batch(silent=True)
+        had_filter = self._focus_filter != "all"
+        self._focus_results.clear()
+        self._focus_filter = "all"
+        self._card_icon_cache.clear()
+        self._placeholder_cache.clear()
+        self.loupe_widget.set_focus_eval_result(None)
+        if had_filter:
+            if self._disk_preview_mode:
+                self._rebuild_disk_preview_from_cache(preserve_selection=True)
+            else:
+                self._reload_grid()
+        else:
+            self._grid_model.notify_all_icons_changed()
+            self._filmstrip_model.notify_all_icons_changed()
+            self._refresh_focus_filter_bar()
+        self._notify_toast("已清除本次对焦检测结果")
+
+    # ---------------- Fused Bird-Body Detection + BirdTrace Species ID (Session-cached) ----------------
+
+    def _get_session_ai_result(self, file_path: str | None) -> SessionAutoSpeciesEntry | None:
+        if not file_path or not self._session_ai_results:
+            return None
+        return self._session_ai_results.get(norm_photo_key(file_path))
+
+    def _save_manual_loupe_ai_result(
+        self,
+        file_path: str,
+        result: BirdTraceInferenceResult,
+        crop_box_norm: tuple[float, float, float, float] | None,
+    ) -> None:
+        """Keep manual Loupe BirdTrace results in the same session cache (bound to sibling JPG/RAW)."""
+        if not file_path:
+            return
+        cand_paths = [r.file_path for r in (self._last_unfiltered_records or self._current_photos)]
+        bound_paths, _fb = find_sibling_pair_paths(file_path, cand_paths)
+        entry = SessionAutoSpeciesEntry(
+            file_path=file_path,
+            file_name=Path(file_path).name,
+            inference=result,
+            bird_bbox_norm=crop_box_norm,
+            used_bird_box=False,
+            bound_paths=tuple(bound_paths),
+        )
+        for bp in bound_paths:
+            self._session_ai_results[norm_photo_key(bp)] = bind_species_entry_to_path(entry, bp)
+
+    def _on_auto_species_results_updated(self, mapping: dict[str, SessionAutoSpeciesEntry]) -> None:
+        if not mapping:
+            return
+        self._session_ai_results.update(mapping)
+        if self.center_stack.currentIndex() == 1:
+            self.inspector.sync_cached_ai_results_for_current()
+
+    def _apply_auto_species_assignments(self, assignments: list[tuple[list[PhotoRecord], str]]) -> int:
+        """Write user-confirmed species predictions into catalog with full Undo & Lifer support."""
+        if not assignments:
+            return 0
+        all_target_photos: list[PhotoRecord] = []
+        seen_keys: set[str] = set()
+        for photos, _sp in assignments:
+            for p in photos:
+                k = norm_photo_key(p.file_path)
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    all_target_photos.append(p)
+
+        all_ids = self.catalog.ensure_indexed(all_target_photos)
+        if not all_ids:
+            return 0
+
+        # Refresh photo_id lookup after ensure_indexed
+        id_by_key: dict[str, int] = {}
+        for p in all_target_photos:
+            if p.photo_id is not None:
+                id_by_key[norm_photo_key(p.file_path)] = p.photo_id
+            else:
+                rec = self.db.get_photo_by_path(p.file_path)
+                if rec is not None and rec.photo_id is not None:
+                    id_by_key[norm_photo_key(p.file_path)] = rec.photo_id
+
+        applied_total = 0
+        species_set: set[str] = set()
+        with self.undo_manager.record(all_ids, f"自动识鸟确认归类（{len(all_ids)} 张）"):
+            for photos, species_cn in assignments:
+                ids = [id_by_key[norm_photo_key(p.file_path)] for p in photos if norm_photo_key(p.file_path) in id_by_key]
+                if ids:
+                    self.catalog.assign_species(ids, species_cn)
+                    applied_total += len(ids)
+                    species_set.add(species_cn)
+
+        if applied_total > 0:
+            self._on_photos_modified(f"✓ 已确认填入 {applied_total} 张照片（涉及 {len(species_set)} 个鸟种，支持 Ctrl+Z 撤销）")
+        return applied_total
+
+    def open_auto_species_id_dialog(self) -> None:
+        """Open fused Bird-Body + BirdTrace Species ID & probability screening dialog from Grid view."""
+        if not is_birdtrace_installed(self.db_path.parent):
+            ans = QMessageBox.question(
+                self,
+                "需先安装离线识鸟模型",
+                "「自动识鸟」需要搭配本地 BirdTrace-FastViT 鸟种识别模型使用。\n\n"
+                "当前尚未安装该模型包，是否立即打开「设置 → 离线 AI 识鸟模型」进行一键下载或导入？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self.open_settings_dialog()
+            return
+
+        all_photos = list(self._last_unfiltered_records or self._current_photos)
+        selected_photos = list(self._get_selected_photos())
+        if not all_photos:
+            QMessageBox.information(self, "暂无照片", "当前网格视图中没有可识别的照片，请先打开目录或导入照片。")
+            return
+
+        # Reuse already-detected bird bboxes from session focus detection if available!
+        existing_boxes: dict[str, tuple[tuple[float, float, float, float], float]] = {}
+        for k, fres in self._focus_results.items():
+            if fres.primary_bird is not None:
+                existing_boxes[k] = (fres.primary_bird.bbox_norm, fres.primary_bird.detect_conf)
+
+        saved_region = (self.db.get_setting("ai_birdtrace_region", "china") or "china").strip()
+        dlg = AutoSpeciesReviewDialog(
+            self,
+            catalog=self.catalog,
+            all_photos=all_photos,
+            selected_photos=selected_photos,
+            data_dir=self.db_path.parent,
+            session_ai_results=self._session_ai_results,
+            existing_bird_boxes=existing_boxes,
+            initial_model_key=self._focus_model_key,
+            initial_region=saved_region,
+            on_results_updated=self._on_auto_species_results_updated,
+            on_apply_assignments=self._apply_auto_species_assignments,
+        )
+        dlg.exec()
+        # Keep Inspector region selector & cached results synced after closing the review dialog
+        self.inspector.sync_cached_ai_results_for_current()

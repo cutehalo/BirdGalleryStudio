@@ -209,6 +209,8 @@ class InspectorPanel(QScrollArea):
         self._ai_request_id = 0
         self._ai_last_photo_path: str = ""
         self._ai_last_predictions: list[BirdTracePrediction] = []
+        self._session_ai_provider = None
+        self._session_ai_saver = None
         self._ai_worker: _BirdTraceInferWorker | None = None
         self._stickers: StickerIconProvider | None = None
         self._last_modified_ids: list[int] = []
@@ -1220,6 +1222,33 @@ class InspectorPanel(QScrollArea):
         """Show AI Bird ID section strictly in Loupe (查看界面) when the model pack is installed."""
         self._in_loupe_mode = bool(in_loupe)
         self._sync_ai_card_visibility()
+        if self._in_loupe_mode:
+            self.sync_cached_ai_results_for_current()
+
+    def set_session_ai_hooks(self, provider, saver=None) -> None:
+        """Connect ephemeral session AI result lookup/save hooks so Grid auto-ID displays inside Loupe."""
+        self._session_ai_provider = provider
+        self._session_ai_saver = saver
+
+    def sync_cached_ai_results_for_current(self) -> None:
+        """If the active photo has a cached session AI result (e.g. from Grid auto-ID), display it immediately."""
+        cur_path = self._selected_photos[0].file_path if self._selected_photos else ""
+        if not cur_path or self._session_ai_provider is None:
+            return
+        cached = self._session_ai_provider(cur_path)
+        if cached is None:
+            return
+        inf = getattr(cached, "inference", cached)
+        if not isinstance(inf, BirdTraceInferenceResult):
+            return
+        used_bird_box = bool(getattr(cached, "used_bird_box", False))
+        scope_lbl = "自动框鸟体" if used_bird_box else ("框选" if inf.used_crop else "整图")
+        if inf.predictions:
+            self.lbl_ai_status.setText(f"✓ {scope_lbl} · {inf.region_label} · {inf.elapsed_ms:.0f} ms")
+            self._render_ai_predictions(inf.predictions)
+        else:
+            self._clear_ai_results_ui()
+            self.lbl_ai_status.setText("未检出有效鸟种候选，可手动点击「识别整图」或「框选区域」")
 
     def refresh_ai_model_availability(self) -> bool:
         """Re-check whether BirdTrace ONNX model pack is installed and update sidebar visibility."""
@@ -1247,7 +1276,11 @@ class InspectorPanel(QScrollArea):
             self.btn_ai_identify.setText("识别整图")
             self._clear_ai_results_ui()
             if cur_path:
-                self.lbl_ai_status.setText("点击「识别整图」，或点「框选区域」在左侧大图框出目标鸟")
+                cached = self._session_ai_provider(cur_path) if self._session_ai_provider is not None else None
+                if cached is not None:
+                    self.sync_cached_ai_results_for_current()
+                else:
+                    self.lbl_ai_status.setText("点击「识别整图」，或点「框选区域」在左侧大图框出目标鸟")
             else:
                 self.lbl_ai_status.setText("请先选择一张照片")
 
@@ -1343,6 +1376,8 @@ class InspectorPanel(QScrollArea):
 
         scope_lbl = "框选" if result.used_crop else "整图"
         self.lbl_ai_status.setText(f"✓ {scope_lbl} · {result.region_label} · {result.elapsed_ms:.0f} ms")
+        if self._session_ai_saver is not None:
+            self._session_ai_saver(photo_path, result, self._ai_crop_box_norm)
         self._render_ai_predictions(result.predictions)
 
     def _on_ai_infer_failed(self, req_id: int, _photo_path: str, err: str) -> None:

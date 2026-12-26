@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_OWNER = "cutehalo"
 GITHUB_REPO = "BirdGalleryStudio"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"

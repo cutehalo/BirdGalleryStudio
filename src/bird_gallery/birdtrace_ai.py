@@ -238,7 +238,7 @@ def _download_file_atomic(
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "BirdGalleryStudio/1.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "BirdGalleryStudio/1.3"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             total_hdr = resp.headers.get("Content-Length")

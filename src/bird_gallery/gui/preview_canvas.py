@@ -7,7 +7,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QGraphicsPathItem,
     QGraphicsPixmapItem,
@@ -192,6 +192,35 @@ class _ImageGraphicsView(QGraphicsView):
         self._focus_size: str = FOCUS_SIZE_SMALL
         self._focus_info: FocusPointInfo | None = None
 
+        # Session-only Focus Evaluation vector overlays (bird mask contour + bbox + sharpest peak brackets)
+        self._eval_mask_item = QGraphicsPathItem()
+        self._eval_mask_item.setZValue(13.5)
+        self._eval_mask_item.setVisible(False)
+        self._scene.addItem(self._eval_mask_item)
+
+        self._eval_bbox_item = QGraphicsPathItem()
+        self._eval_bbox_item.setZValue(13.8)
+        self._eval_bbox_item.setVisible(False)
+        self._scene.addItem(self._eval_bbox_item)
+
+        self._eval_peak_item = QGraphicsPathItem()
+        self._eval_peak_item.setZValue(14.2)
+        self._eval_peak_item.setVisible(False)
+        self._scene.addItem(self._eval_peak_item)
+
+        self._show_focus_eval_overlay: bool = True
+        self._focus_eval_result = None
+
+        # Floating top-left verdict HUD badge pinned to viewport (unobtrusive, hides cleanly when toggled off)
+        self._eval_hud = QLabel(self)
+        self._eval_hud.setVisible(False)
+        self._eval_hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._eval_hud.setStyleSheet(
+            "background-color: rgba(14, 20, 26, 215); color: #F1F5F9; "
+            "border: 1px solid rgba(148, 163, 184, 110); border-radius: 8px; "
+            "padding: 5px 11px; font-size: 12px; font-weight: 600;"
+        )
+
         self._crop_mode = False
         self._crop_dragging = False
         self._crop_origin_norm: tuple[float, float] | None = None
@@ -230,6 +259,10 @@ class _ImageGraphicsView(QGraphicsView):
         self.next_nav_zone.setGeometry(max(vp_rect.left(), vp_rect.right() - zw + 1), vp_rect.top(), zw, zh)
         self.prev_nav_zone.raise_()
         self.next_nav_zone.raise_()
+        if hasattr(self, "_eval_hud") and self._eval_hud.isVisible():
+            self._eval_hud.adjustSize()
+            self._eval_hud.move(vp_rect.left() + 14, vp_rect.top() + 12)
+            self._eval_hud.raise_()
 
     def _dpr(self) -> float:
         return max(1.0, float(self.devicePixelRatioF() or 1.0))
@@ -275,6 +308,139 @@ class _ImageGraphicsView(QGraphicsView):
     def set_focus_point_info(self, info: FocusPointInfo | None) -> None:
         self._focus_info = info
         self._sync_focus_point_overlay()
+
+    def set_show_focus_eval_overlay(self, enabled: bool) -> None:
+        self._show_focus_eval_overlay = bool(enabled)
+        self._sync_focus_eval_overlay()
+
+    def set_focus_eval_result(self, result) -> None:
+        self._focus_eval_result = result
+        self._sync_focus_eval_overlay()
+
+    def _sync_focus_eval_overlay(self) -> None:
+        bounds = self._image_scene_rect()
+        res = self._focus_eval_result
+        if (
+            not self._show_focus_eval_overlay
+            or res is None
+            or bounds.width() <= 1.0
+            or bounds.height() <= 1.0
+        ):
+            self._eval_mask_item.setVisible(False)
+            self._eval_bbox_item.setVisible(False)
+            self._eval_peak_item.setVisible(False)
+            self._eval_hud.setVisible(False)
+            return
+
+        color_map = {
+            "sharp": "#34D399",
+            "marginal": "#FBBF24",
+            "out_of_focus": "#F87171",
+            "no_bird": "#94A3B8",
+            "error": "#F43F5E",
+        }
+        dot_map = {"sharp": "🟢", "marginal": "🟡", "out_of_focus": "🔴", "no_bird": "⚪", "error": "⚠"}
+        hex_col = color_map.get(res.verdict, "#34D399")
+        v_col = QColor(hex_col)
+
+        # 1. Bird segmentation contour mask
+        mask_path = QPainterPath()
+        pri = res.primary_bird
+        if pri is not None and len(pri.contour_norm) >= 3:
+            poly = QPolygonF(
+                [QPointF(bounds.left() + x * bounds.width(), bounds.top() + y * bounds.height()) for x, y in pri.contour_norm]
+            )
+            mask_path.addPolygon(poly)
+            mask_path.closeSubpath()
+        if not mask_path.isEmpty():
+            fill_c = QColor(v_col)
+            fill_c.setAlpha(30)
+            edge_c = QColor(v_col)
+            edge_c.setAlpha(215)
+            m_pen = QPen(edge_c, 1.8)
+            m_pen.setCosmetic(True)
+            self._eval_mask_item.setPen(m_pen)
+            self._eval_mask_item.setBrush(QBrush(fill_c))
+            self._eval_mask_item.setPath(mask_path)
+            self._eval_mask_item.setVisible(True)
+        else:
+            self._eval_mask_item.setVisible(False)
+
+        # 2. Primary bird detection dashed bounding box (avoids clutter from low-conf secondary foliage)
+        bbox_path = QPainterPath()
+        if pri is not None:
+            x1, y1, x2, y2 = pri.bbox_norm
+            bbox_path.addRect(
+                QRectF(
+                    bounds.left() + x1 * bounds.width(),
+                    bounds.top() + y1 * bounds.height(),
+                    max(2.0, (x2 - x1) * bounds.width()),
+                    max(2.0, (y2 - y1) * bounds.height()),
+                )
+            )
+        if not bbox_path.isEmpty():
+            b_pen = QPen(QColor(56, 189, 248, 210), 1.5, Qt.PenStyle.DashLine)
+            b_pen.setCosmetic(True)
+            self._eval_bbox_item.setPen(b_pen)
+            self._eval_bbox_item.setBrush(Qt.BrushStyle.NoBrush)
+            self._eval_bbox_item.setPath(bbox_path)
+            self._eval_bbox_item.setVisible(True)
+        else:
+            self._eval_bbox_item.setVisible(False)
+
+        # 3. Sharpest local patch golden brackets
+        peak_path = QPainterPath()
+        if pri is not None and pri.peak_patch_norm is not None:
+            px1, py1, px2, py2 = pri.peak_patch_norm
+            pr = QRectF(
+                bounds.left() + px1 * bounds.width(),
+                bounds.top() + py1 * bounds.height(),
+                max(4.0, (px2 - px1) * bounds.width()),
+                max(4.0, (py2 - py1) * bounds.height()),
+            )
+            ax = pr.width() * 0.26
+            ay = pr.height() * 0.26
+            for sx, sy, dx, dy in (
+                (pr.left(), pr.top(), 1.0, 1.0),
+                (pr.right(), pr.top(), -1.0, 1.0),
+                (pr.left(), pr.bottom(), 1.0, -1.0),
+                (pr.right(), pr.bottom(), -1.0, -1.0),
+            ):
+                peak_path.moveTo(sx, sy)
+                peak_path.lineTo(sx + dx * ax, sy)
+                peak_path.moveTo(sx, sy)
+                peak_path.lineTo(sx, sy + dy * ay)
+        if not peak_path.isEmpty():
+            p_pen = QPen(QColor("#FBBF24"), 2.0)
+            p_pen.setCosmetic(True)
+            self._eval_peak_item.setPen(p_pen)
+            self._eval_peak_item.setBrush(Qt.BrushStyle.NoBrush)
+            self._eval_peak_item.setPath(peak_path)
+            self._eval_peak_item.setVisible(True)
+        else:
+            self._eval_peak_item.setVisible(False)
+
+        # 4. Top-left compact floating HUD verdict pill
+        dot = dot_map.get(res.verdict, "●")
+        score_str = f" {res.bird_sharpness:.1f}分" if pri is not None else ""
+        af_extra = ""
+        if res.focus_stolen and res.af_point_sharpness is not None:
+            af_extra = f" · 焦点处 {res.af_point_sharpness:.0f} >> 鸟体 {res.bird_sharpness:.0f} (抢焦)"
+        elif res.af_status == "hit_mask":
+            af_extra = " · 对焦点命中鸟体"
+        elif res.af_status == "missed" and pri is not None:
+            af_extra = " · 对焦点落于鸟外"
+        self._eval_hud.setText(f"{dot} {res.verdict_label}{score_str}{af_extra}")
+        self._eval_hud.setStyleSheet(
+            f"background-color: rgba(14, 20, 26, 218); color: {hex_col}; "
+            f"border: 1px solid {hex_col}; border-radius: 8px; "
+            "padding: 5px 11px; font-size: 12px; font-weight: 600;"
+        )
+        self._eval_hud.setVisible(True)
+        self._eval_hud.adjustSize()
+        vp_rect = self.viewport().geometry()
+        self._eval_hud.move(vp_rect.left() + 14, vp_rect.top() + 12)
+        self._eval_hud.raise_()
 
     def _sync_focus_point_overlay(self) -> None:
         bounds = self._image_scene_rect()
@@ -456,6 +622,7 @@ class _ImageGraphicsView(QGraphicsView):
         self._pixmap_item.setPixmap(pixmap)
         self._scene.setSceneRect(QRectF(pixmap.rect()))
         self._sync_focus_point_overlay()
+        self._sync_focus_eval_overlay()
         self._fit_mode = True
         self.resetTransform()
         self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
@@ -490,6 +657,7 @@ class _ImageGraphicsView(QGraphicsView):
             self._using_fit_pixmap = False
             self._sync_crop_rect_overlay()
             self._sync_focus_point_overlay()
+            self._sync_focus_eval_overlay()
         return True
 
     def _render_crisp_fit_pixmap(self) -> None:
@@ -523,6 +691,7 @@ class _ImageGraphicsView(QGraphicsView):
             self._using_fit_pixmap = True
             self._sync_crop_rect_overlay()
             self._sync_focus_point_overlay()
+            self._sync_focus_eval_overlay()
             self.resetTransform()
             self._zoom_factor = scaled_qimg.width() / float(orig_w)
             self.zoom_changed.emit(self._zoom_factor)
@@ -670,6 +839,9 @@ class LoupePreviewWidget(QWidget):
     next_requested = Signal()
     back_to_grid_requested = Signal()
     edit_tags_requested = Signal()
+    focus_points_toggled = Signal(bool)
+    focus_overlay_toggled = Signal(bool)
+    evaluate_current_focus_requested = Signal()
     ai_crop_region_changed = Signal(object)
     ai_crop_region_finished = Signal(object)
 
@@ -720,6 +892,34 @@ class LoupePreviewWidget(QWidget):
         self.btn_edit_tags.clicked.connect(self.edit_tags_requested.emit)
         top_layout.addWidget(self.btn_edit_tags)
 
+        self.btn_toggle_focus_points = QPushButton("⊕ 对焦点: 关")
+        self.btn_toggle_focus_points.setObjectName("SubHeaderToggleBtn")
+        self.btn_toggle_focus_points.setCheckable(True)
+        self.btn_toggle_focus_points.setChecked(False)
+        self.btn_toggle_focus_points.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_focus_points.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_toggle_focus_points.setToolTip("开启/关闭相机机内对焦点叠加显示（支持索尼/尼康/佳能/富士等，与偏好设置同步）")
+        self.btn_toggle_focus_points.toggled.connect(self._on_focus_points_btn_toggled)
+        top_layout.addWidget(self.btn_toggle_focus_points)
+
+        self.btn_toggle_focus_overlay = QPushButton("🎯 检测框: 开")
+        self.btn_toggle_focus_overlay.setObjectName("SubHeaderToggleBtn")
+        self.btn_toggle_focus_overlay.setCheckable(True)
+        self.btn_toggle_focus_overlay.setChecked(True)
+        self.btn_toggle_focus_overlay.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_focus_overlay.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_toggle_focus_overlay.setToolTip("开启/关闭查看页的对焦检测轮廓框、鸟体框、最锐热区与判定提示（仅本次整理有效）")
+        self.btn_toggle_focus_overlay.toggled.connect(self._on_focus_overlay_btn_toggled)
+        top_layout.addWidget(self.btn_toggle_focus_overlay)
+
+        self.btn_eval_focus = QPushButton("检测当前图")
+        self.btn_eval_focus.setObjectName("SubtleActionBtn")
+        self.btn_eval_focus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_eval_focus.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_eval_focus.setToolTip("立即对当前照片运行一次临时对焦检测（同名 JPG+RAW 自动绑定，关闭软件不保留）")
+        self.btn_eval_focus.clicked.connect(self.evaluate_current_focus_requested.emit)
+        top_layout.addWidget(self.btn_eval_focus)
+
         self.lbl_zoom = QLabel("100%")
         self.lbl_zoom.setObjectName("LoupeZoomBadge")
         self.lbl_zoom.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -767,8 +967,16 @@ class LoupePreviewWidget(QWidget):
     def current_file_path(self) -> str:
         return self._current_path
 
+    def _on_focus_points_btn_toggled(self, checked: bool) -> None:
+        self.set_show_focus_points(checked)
+        self.focus_points_toggled.emit(bool(checked))
+
     def set_show_focus_points(self, enabled: bool) -> None:
         self._show_focus_points = bool(enabled)
+        self.btn_toggle_focus_points.blockSignals(True)
+        self.btn_toggle_focus_points.setChecked(self._show_focus_points)
+        self.btn_toggle_focus_points.setText("⊕ 对焦点: 开" if self._show_focus_points else "⊕ 对焦点: 关")
+        self.btn_toggle_focus_points.blockSignals(False)
         self.canvas.set_show_focus_points(self._show_focus_points)
         if self._show_focus_points and self._current_path:
             self._refresh_current_focus_points()
@@ -780,6 +988,25 @@ class LoupePreviewWidget(QWidget):
 
     def set_focus_point_size(self, size: str) -> None:
         self.canvas.set_focus_point_size(size)
+
+    def _on_focus_overlay_btn_toggled(self, checked: bool) -> None:
+        self.btn_toggle_focus_overlay.setText("🎯 检测框: 开" if checked else "🎯 检测框: 关")
+        self.canvas.set_show_focus_eval_overlay(checked)
+        self.focus_overlay_toggled.emit(checked)
+
+    def set_show_focus_eval_overlay(self, enabled: bool) -> None:
+        self.btn_toggle_focus_overlay.blockSignals(True)
+        self.btn_toggle_focus_overlay.setChecked(bool(enabled))
+        self.btn_toggle_focus_overlay.setText("🎯 检测框: 开" if enabled else "🎯 检测框: 关")
+        self.btn_toggle_focus_overlay.blockSignals(False)
+        self.canvas.set_show_focus_eval_overlay(bool(enabled))
+
+    def set_focus_eval_result(self, result) -> None:
+        self.canvas.set_focus_eval_result(result)
+
+    def set_focus_eval_busy(self, busy: bool) -> None:
+        self.btn_eval_focus.setEnabled(not busy)
+        self.btn_eval_focus.setText("检测中…" if busy else "检测当前图")
 
     def _refresh_current_focus_points(self) -> None:
         if not self._show_focus_points or not self._current_path:

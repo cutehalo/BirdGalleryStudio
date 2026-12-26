@@ -153,12 +153,12 @@ flowchart LR
 请前往仓库 [**Releases 页面**](https://github.com/cutehalo/BirdGalleryStudio/releases) 下载对应系统的最新安装包：
 
 ### 1. Windows 10 / 11（64位免安装版）
-1. 下载 **`BirdGalleryStudio-v1.0.0-win64.zip`** 并解压至任意目录。
+1. 下载 **`BirdGalleryStudio-v1.3-win64.zip`** 并解压至任意目录。
 2. 双击运行 **`BirdGalleryStudio.exe`** 即可启动。
    - **便携存储机制**：默认在 `BirdGalleryStudio.exe` 同级目录自动创建本地图库数据库 `bird_gallery.db` 与缩略图缓存 `.bird_gallery_cache`（若置于系统只读目录则自动回退至 `%LOCALAPPDATA%/鸟羽集`）。
 
 ### 2. macOS（Apple Silicon M 系列芯片）
-1. 下载 **`BirdGalleryStudio-v1.2-macos-arm64.dmg`**（或 `.zip`）。
+1. 下载 **`BirdGalleryStudio-v1.3-macos-arm64.dmg`**（或 `.zip`）。
 2. 打开 `.dmg` 将 **`BirdGalleryStudio.app`** 拖入 `Applications`（应用程序）文件夹（或直接解压 `.zip` 运行）。
    - **macOS 数据目录**：数据库与缓存自动规范存储于 `~/Library/Application Support/BirdGalleryStudio/`，升级替换 `.app` 时个人图库数据永久保留。
    - **首次打开安全提示**：由于采用开源本地 `ad-hoc` 签名（未绑定商业付费 Apple 开发者证书），首次启动若系统提示“无法验证开发者”，请在 **「系统设置 → 隐私与安全性」** 底部点击 **“仍要打开”**，或在终端执行一次以下命令即可正常双击运行：

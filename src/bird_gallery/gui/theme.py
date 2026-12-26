@@ -1725,6 +1725,65 @@ QListView#FieldGuideGrid::item:selected {{
     padding: 0px;
 }}
 
+/* ---- Session-only Focus Detection Filter Bar (Grid view) ---- */
+QFrame#FocusFilterBar {{
+    background-color: {tok.sub_header_bg};
+    border-bottom: 1px solid {tok.border_subtle};
+}}
+
+QPushButton#FocusFilterAll,
+QPushButton#FocusFilterSharp,
+QPushButton#FocusFilterMarginal,
+QPushButton#FocusFilterOof,
+QPushButton#FocusFilterNoBird {{
+    background-color: {tok.control_bg};
+    color: {tok.text_secondary};
+    border: 1px solid {tok.border_control};
+    border-radius: 12px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#FocusFilterAll:hover,
+QPushButton#FocusFilterSharp:hover,
+QPushButton#FocusFilterMarginal:hover,
+QPushButton#FocusFilterOof:hover,
+QPushButton#FocusFilterNoBird:hover {{
+    background-color: {tok.control_hover_bg};
+    color: {tok.text_primary};
+}}
+
+QPushButton#FocusFilterAll:checked {{
+    background-color: {tok.primary_container};
+    border-color: {tok.primary};
+    color: {tok.on_primary_container};
+}}
+
+QPushButton#FocusFilterSharp:checked {{
+    background-color: rgba(34, 197, 94, 0.22);
+    border-color: #22C55E;
+    color: {'#86EFAC' if tok.is_dark else '#15803D'};
+}}
+
+QPushButton#FocusFilterMarginal:checked {{
+    background-color: rgba(245, 158, 11, 0.22);
+    border-color: #F59E0B;
+    color: {'#FDE68A' if tok.is_dark else '#B45309'};
+}}
+
+QPushButton#FocusFilterOof:checked {{
+    background-color: rgba(239, 68, 68, 0.22);
+    border-color: #EF4444;
+    color: {'#FCA5A5' if tok.is_dark else '#B91C1C'};
+}}
+
+QPushButton#FocusFilterNoBird:checked {{
+    background-color: rgba(148, 163, 184, 0.22);
+    border-color: #94A3B8;
+    color: {tok.text_primary};
+}}
+
 QListView#FilmstripGrid::item {{
     background-color: transparent;
     border: 2px solid transparent;
@@ -3199,6 +3258,8 @@ def render_photo_card_from_qimage(
     scrub_total: int = 0,
     crop_fill: bool = False,
     placeholder_text: str = "加载中…",
+    focus_verdict: str = "",
+    focus_badge: str = "",
 ) -> QPixmap:
     """Render a rounded gallery card supporting both borderless Cover-fill and Full-frame modes."""
     tok = get_active_theme()
@@ -3357,7 +3418,22 @@ def render_photo_card_from_qimage(
         painter.setFont(font_badge)
 
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    if burst_expanded:
+    if focus_verdict in ("sharp", "marginal", "out_of_focus", "no_bird"):
+        if focus_verdict == "sharp":
+            f_rim = QColor("#34D399" if tok.is_dark else "#16A34A")
+            f_w = 2.8
+        elif focus_verdict == "marginal":
+            f_rim = QColor("#FBBF24" if tok.is_dark else "#D97706")
+            f_w = 2.8
+        elif focus_verdict == "out_of_focus":
+            f_rim = QColor("#F87171" if tok.is_dark else "#DC2626")
+            f_w = 2.8
+        else:
+            f_rim = QColor("#94A3B8")
+            f_w = 1.8
+        painter.setPen(QPen(f_rim, f_w))
+        painter.drawPath(card_path)
+    elif burst_expanded:
         exp_col = QColor("#38BDF8") if tok.is_dark else QColor("#0284C7")
         exp_col.setAlpha(195)
         painter.setPen(QPen(exp_col, 2.0))
@@ -3372,29 +3448,72 @@ def render_photo_card_from_qimage(
         painter.setPen(QPen(rim_col, 1.0))
         painter.drawPath(card_path)
 
-    # Top-left: Pick / Reject flag (translucent dark glass ensures legibility over bright skies & snow)
+    # Top-left: Pick / Reject flag + optional session Focus Detection verdict pill
     top_pad_y = int(top_inset) + 5
+    top_left_y = top_pad_y
     if pick_flag > 0:
         _draw_frosted_pill(
             painter,
             7,
-            top_pad_y,
+            top_left_y,
             "留片",
             bg=QColor(12, 42, 33, 222),
             fg=QColor("#6EE7B7"),
             border=QColor(16, 185, 129, 150),
             dot_color=QColor("#10B981"),
         )
+        top_left_y += pill_h + 3
     elif pick_flag < 0:
         _draw_frosted_pill(
             painter,
             7,
-            top_pad_y,
+            top_left_y,
             "淘汰",
             bg=QColor(52, 18, 28, 222),
             fg=QColor("#FDA4AF"),
             border=QColor(244, 63, 94, 150),
             dot_color=QColor("#F43F5E"),
+        )
+        top_left_y += pill_h + 3
+
+    if focus_badge:
+        if focus_verdict == "sharp":
+            f_bg, f_fg, f_bd, f_dot = (
+                QColor(10, 42, 30, 234),
+                QColor("#86EFAC"),
+                QColor(34, 197, 94, 185),
+                QColor("#22C55E"),
+            )
+        elif focus_verdict == "marginal":
+            f_bg, f_fg, f_bd, f_dot = (
+                QColor(52, 34, 8, 234),
+                QColor("#FDE68A"),
+                QColor(245, 158, 11, 185),
+                QColor("#F59E0B"),
+            )
+        elif focus_verdict == "out_of_focus":
+            f_bg, f_fg, f_bd, f_dot = (
+                QColor(58, 16, 22, 236),
+                QColor("#FCA5A5"),
+                QColor(239, 68, 68, 195),
+                QColor("#EF4444"),
+            )
+        else:
+            f_bg, f_fg, f_bd, f_dot = (
+                QColor(24, 32, 42, 222),
+                QColor("#CBD5E1"),
+                QColor(148, 163, 184, 150),
+                QColor("#94A3B8"),
+            )
+        _draw_frosted_pill(
+            painter,
+            7,
+            top_left_y,
+            focus_badge,
+            bg=f_bg,
+            fg=f_fg,
+            border=f_bd,
+            dot_color=f_dot,
         )
 
     # Top-right: Burst stack count/index, Star rating & RAW/JPG+RAW badge
