@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -853,6 +853,51 @@ class FieldGuideView(QWidget):
         """Drop cached rendered card pixmaps so updated covers or thumbnails re-render immediately."""
         self._grid_model.clear_cache()
         self.regional_view.invalidate_cache()
+
+    def get_species_card_hero_snapshot(
+        self,
+        species_cn: str,
+        target_widget: QWidget,
+    ) -> tuple[QRect, QPixmap] | None:
+        """Return (visual_rect_in_target_widget, cover_pixmap) for *species_cn* if currently visible."""
+        if self._scope == "region" or not species_cn:
+            return None
+        vp = self.grid.viewport()
+        if vp is None or not vp.isVisible():
+            return None
+        cards = self._grid_model._cards
+        row = -1
+        for i, c in enumerate(cards):
+            if c.common_name_cn == species_cn:
+                row = i
+                break
+        if row < 0:
+            return None
+        idx = self._grid_model.index(row, 0)
+        rect = self.grid.visualRect(idx)
+        if not rect.isValid() or not rect.intersects(vp.rect()):
+            return None
+        top_left = vp.mapTo(target_widget, rect.topLeft())
+        mapped = QRect(top_left, rect.size()).adjusted(6, 6, -6, -42)
+        if mapped.width() < 16 or mapped.height() < 16:
+            mapped = QRect(top_left, rect.size())
+
+        # Prefer already-cached fast cover pixmap from AsyncSpeciesCoverLoader (zero blocking I/O)
+        spec = self._grid_model.fast_card_spec(row)
+        pix = QPixmap()
+        if spec is not None:
+            card_obj, cover_path, loader = spec
+            if cover_path:
+                cached_pm = loader.get_resize_fallback(cover_path, card_obj.cover_crop)
+                if cached_pm is not None and not cached_pm.isNull():
+                    pix = cached_pm
+        if pix.isNull():
+            ic = self._grid_model.data(idx, Qt.ItemDataRole.DecorationRole)
+            if isinstance(ic, QIcon) and not ic.isNull():
+                pix = ic.pixmap(208, 196)
+        if pix.isNull():
+            return None
+        return mapped, pix
 
     def open_cover_picker(self, species_cn: str) -> bool:
         """Open visual cover picker for *species_cn*; returns True if cover changed."""

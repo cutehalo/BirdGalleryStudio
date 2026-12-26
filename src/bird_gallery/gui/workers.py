@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import os
 import threading
@@ -19,6 +20,7 @@ from bird_gallery.config import (
 from bird_gallery.db import GalleryDatabase
 from bird_gallery.image_io import extract_burst_exif, is_raw_file, load_preview_image, save_thumbnail
 from bird_gallery.models import FilterQuery, PhotoRecord, ScanSummary
+from bird_gallery.stacking import DEFAULT_BURST_GAP_MS, build_gallery_stacks
 from bird_gallery.taxonomy import TaxonomyMapper
 
 
@@ -135,7 +137,7 @@ class DiskFolderScanWorker(QThread):
         request_id: int,
         folder: Path,
         db_path: Path,
-        max_items: int = 500,
+        max_items: int = 20_000,
     ) -> None:
         super().__init__()
         self.request_id = request_id
@@ -238,15 +240,127 @@ def _read_scaled_qimage_fast(path_str: str, box_size: int) -> QImage | None:
     return qimg
 
 
-class ThumbnailStreamWorker(QThread):
-    """Multi-core, viewport-prioritized thumbnail decoder using fast QImageReader DCT scaling.
+class LibraryGridLoadWorker(QThread):
+    """Streams remaining SQLite photo pages off the UI thread so 50k-100k+ libraries open instantaneously.
 
-    1. Prioritizes visible viewport rows first (and re-prioritizes dynamically as the user scrolls).
-    2. Decodes across 2-6 worker threads in parallel (C++ Qt/libjpeg releases the GIL).
-    3. Never degrades original photo quality; only accelerates grid card preview decoding.
+    - When burst stacking is OFF: emits chunk_ready(req_id, chunk, is_done) for O(batch) incremental appends.
+    - When burst stacking is ON: streams chunks for header progress, then computes build_gallery_stacks()
+      off the UI thread and emits full_stacks_ready(req_id, all_raw, display_stacks, pair_cnt, burst_cnt).
+    """
+
+    total_count_ready = Signal(int, int)  # request_id, total_matching
+    chunk_ready = Signal(int, object, bool)  # request_id, list[PhotoRecord], is_done
+    progress_loaded = Signal(int, int)  # request_id, loaded_raw_count
+    full_stacks_ready = Signal(int, object, object, int, int)  # req_id, raw_records, stacks, pair_cnt, burst_cnt
+    load_failed = Signal(int, str)
+
+    def __init__(
+        self,
+        request_id: int,
+        db_path: Path,
+        query: FilterQuery,
+        *,
+        start_offset: int,
+        chunk_size: int = 4000,
+        compute_stacks: bool = False,
+        stack_bursts: bool = False,
+        burst_gap_ms: int = DEFAULT_BURST_GAP_MS,
+        expanded_stack_ids: set[str] | None = None,
+        initial_records: list[PhotoRecord] | None = None,
+    ) -> None:
+        super().__init__()
+        self.request_id = request_id
+        self.db_path = db_path
+        self.query = query
+        self.start_offset = max(0, int(start_offset))
+        self.chunk_size = max(500, int(chunk_size))
+        self.compute_stacks = bool(compute_stacks)
+        self.stack_bursts = bool(stack_bursts)
+        self.burst_gap_ms = int(burst_gap_ms)
+        self.expanded_stack_ids = set(expanded_stack_ids or ())
+        self.initial_records = list(initial_records or ())
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            db = GalleryDatabase(self.db_path)
+            if self._cancelled:
+                return
+            total_matching = db.count_photos(self.query)
+            max_limit = max(0, int(self.query.limit))
+            effective_total = min(total_matching, max_limit)
+            if self._cancelled:
+                return
+            self.total_count_ready.emit(self.request_id, effective_total)
+
+            all_records: list[PhotoRecord] = list(self.initial_records) if self.compute_stacks else []
+            offset = self.start_offset
+            loaded_so_far = self.start_offset
+
+            while offset < max_limit and not self._cancelled:
+                fetch_n = min(self.chunk_size, max_limit - offset)
+                chunk_q = replace(self.query, limit=fetch_n, offset=offset)
+                chunk = db.query_photos(chunk_q)
+                if self._cancelled:
+                    return
+                if not chunk:
+                    if not self.compute_stacks:
+                        self.chunk_ready.emit(self.request_id, [], True)
+                    break
+
+                offset += len(chunk)
+                loaded_so_far += len(chunk)
+                is_done = (len(chunk) < fetch_n) or (offset >= max_limit) or (
+                    effective_total > 0 and loaded_so_far >= effective_total
+                )
+
+                if self.compute_stacks:
+                    all_records.extend(chunk)
+                    self.progress_loaded.emit(self.request_id, loaded_so_far)
+                else:
+                    self.chunk_ready.emit(self.request_id, chunk, is_done)
+
+                if is_done:
+                    break
+
+            if self._cancelled:
+                return
+
+            if self.compute_stacks:
+                stacks, pair_cnt, burst_cnt = build_gallery_stacks(
+                    all_records,
+                    stack_jpg_raw=False,
+                    stack_bursts=self.stack_bursts,
+                    burst_gap_ms=self.burst_gap_ms,
+                    expanded_stack_ids=self.expanded_stack_ids,
+                )
+                if not self._cancelled:
+                    self.full_stacks_ready.emit(
+                        self.request_id,
+                        all_records,
+                        stacks,
+                        pair_cnt,
+                        burst_cnt,
+                    )
+        except Exception as exc:
+            if not self._cancelled:
+                self.load_failed.emit(self.request_id, str(exc))
+
+
+class ThumbnailStreamWorker(QThread):
+    """Multi-core, viewport-windowed on-demand thumbnail decoder using fast QImageReader DCT scaling.
+
+    1. When viewport_only=True (default for grids), decodes ONLY rows inside a padded window around
+       the visible viewport ([start - pad_before, end + pad_after]) and sleeps at 0% CPU when caught up.
+    2. Prevents offscreen decoding from thrashing the LRU cache or saturating SSD/CPU on 50k+ libraries.
+    3. Supports live enqueue_tasks() for streamed grid pages and LRU-evicted cards scrolled back into view.
     """
 
     batch_ready = Signal(int, object)  # request_id, list[tuple[int, str, QImage]] -> (row_idx, thumb_path, qimg)
+    rows_failed = Signal(int, object)  # request_id, list[str] file_paths that could not be decoded
 
     def __init__(
         self,
@@ -256,25 +370,62 @@ class ThumbnailStreamWorker(QThread):
         disk_cache_dir: Path,
         batch_size: int = 8,
         priority_range: tuple[int, int] = (0, 36),
+        *,
+        viewport_only: bool = True,
+        window_pad_before: int = 32,
+        window_pad_after: int = 112,
+        idle_exit_sec: float = 0.25,
     ) -> None:
         super().__init__()
         self.request_id = request_id
-        self.tasks = tasks
+        self.tasks = list(tasks)
         self.box_size = box_size
         self.disk_cache_dir = disk_cache_dir
         self.batch_size = batch_size
+        self.viewport_only = bool(viewport_only)
+        self.window_pad_before = max(0, int(window_pad_before))
+        self.window_pad_after = max(0, int(window_pad_after))
+        self.idle_exit_sec = max(0.05, float(idle_exit_sec))
         self._cancelled = False
-        self._prio_lock = threading.Lock()
-        self._prio_start = max(0, int(priority_range[0]))
-        self._prio_end = max(self._prio_start, int(priority_range[1]))
+        self._cond = threading.Condition()
+        self._pending: dict[int, tuple[int, str, str | None]] = {t[0]: t for t in self.tasks}
+        self._in_flight_rows: set[int] = set()
+        self._failed_rows: set[int] = set()
+        vis_s = max(0, int(priority_range[0]))
+        vis_e = max(vis_s, int(priority_range[1]))
+        self._vis_start = vis_s
+        self._vis_end = vis_e
+        self._prio_start = max(0, vis_s - self.window_pad_before)
+        self._prio_end = vis_e + self.window_pad_after
 
     def set_priority_range(self, start_row: int, end_row: int) -> None:
-        with self._prio_lock:
-            self._prio_start = max(0, int(start_row) - 8)
-            self._prio_end = max(self._prio_start, int(end_row) + 24)
+        with self._cond:
+            vis_s = max(0, int(start_row))
+            vis_e = max(vis_s, int(end_row))
+            self._vis_start = vis_s
+            self._vis_end = vis_e
+            self._prio_start = max(0, vis_s - self.window_pad_before)
+            self._prio_end = vis_e + self.window_pad_after
+            self._cond.notify_all()
+
+    def enqueue_tasks(self, new_tasks: list[tuple[int, str, str | None]]) -> None:
+        """Thread-safely append new or LRU-evicted rows without restarting the worker."""
+        if not new_tasks or self._cancelled:
+            return
+        added = False
+        with self._cond:
+            for t in new_tasks:
+                row = t[0]
+                if row not in self._pending and row not in self._in_flight_rows and row not in self._failed_rows:
+                    self._pending[row] = t
+                    added = True
+            if added:
+                self._cond.notify_all()
 
     def cancel(self) -> None:
-        self._cancelled = True
+        with self._cond:
+            self._cancelled = True
+            self._cond.notify_all()
 
     def _cached_disk_thumb_path(self, source_file: str) -> Path:
         key = hashlib.sha1(source_file.encode("utf-8")).hexdigest()[:16]
@@ -334,53 +485,106 @@ class ThumbnailStreamWorker(QThread):
             return None
         return None
 
-    def _pop_next_task(self, remaining: dict[int, tuple[int, str, str | None]]) -> tuple[int, str, str | None] | None:
-        if not remaining:
+    def _pop_next_task_locked(self) -> tuple[int, str, str | None] | None:
+        if not self._pending:
             return None
-        with self._prio_lock:
-            p_start, p_end = self._prio_start, self._prio_end
-        # Pick any pending task inside the visible viewport window first
-        for r in range(p_start, p_end + 1):
-            t = remaining.pop(r, None)
+        # 1. Strictly prioritize currently visible rows first
+        for r in range(self._vis_start, self._vis_end + 1):
+            t = self._pending.pop(r, None)
             if t is not None:
+                self._in_flight_rows.add(r)
                 return t
-        # Otherwise pick the earliest remaining row
-        first_key = next(iter(remaining))
-        return remaining.pop(first_key)
+        # 2. Next, prefetch padded look-ahead below the viewport, then look-behind above
+        for r in range(self._vis_end + 1, self._prio_end + 1):
+            t = self._pending.pop(r, None)
+            if t is not None:
+                self._in_flight_rows.add(r)
+                return t
+        for r in range(self._vis_start - 1, self._prio_start - 1, -1):
+            t = self._pending.pop(r, None)
+            if t is not None:
+                self._in_flight_rows.add(r)
+                return t
+        # 3. Viewport-only mode stops here (never decodes thousands of offscreen rows!)
+        if self.viewport_only:
+            return None
+        first_key = next(iter(self._pending))
+        t = self._pending.pop(first_key)
+        self._in_flight_rows.add(first_key)
+        return t
 
     def run(self) -> None:
         self.disk_cache_dir.mkdir(parents=True, exist_ok=True)
-        if not self.tasks or self._cancelled:
+        if self._cancelled:
             return
+        with self._cond:
+            if not self._pending:
+                return
 
-        remaining: dict[int, tuple[int, str, str | None]] = {t[0]: t for t in self.tasks}
-        max_workers = min(6, max(2, (os.cpu_count() or 4) // 2 + 1), len(remaining))
+        max_workers = min(6, max(2, (os.cpu_count() or 4) // 2 + 1))
         batch: list[tuple[int, str, QImage]] = []
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            in_flight: set = set()
+            in_flight: dict = {}  # future -> (row_idx, file_path)
             max_in_flight = max_workers * 2
 
             def _refill() -> None:
-                while len(in_flight) < max_in_flight and remaining and not self._cancelled:
-                    nxt = self._pop_next_task(remaining)
-                    if nxt is None:
-                        break
-                    in_flight.add(pool.submit(self._decode_one, nxt))
+                with self._cond:
+                    while len(in_flight) < max_in_flight and not self._cancelled:
+                        nxt = self._pop_next_task_locked()
+                        if nxt is None:
+                            break
+                        fut = pool.submit(self._decode_one, nxt)
+                        in_flight[fut] = (nxt[0], nxt[1])
 
-            _refill()
-            while in_flight and not self._cancelled:
-                done, in_flight = wait(in_flight, timeout=0.05, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    res = fut.result()
-                    if res is not None:
-                        batch.append(res)
+            while not self._cancelled:
+                _refill()
+                if not in_flight:
+                    if batch and not self._cancelled:
+                        self.batch_ready.emit(self.request_id, batch)
+                        batch = []
+                    with self._cond:
+                        if self._cancelled or not self._pending:
+                            break
+                        # Brief warm-pool grace window for continuous scrolling, then exit cleanly (0 idle threads!)
+                        prev_window = (self._vis_start, self._vis_end, len(self._pending))
+                        self._cond.wait(timeout=self.idle_exit_sec)
+                        if self._cancelled:
+                            break
+                        cur_window = (self._vis_start, self._vis_end, len(self._pending))
+                        if cur_window == prev_window:
+                            break
+                    continue
+
+                done, _pending_futs = wait(list(in_flight.keys()), timeout=0.05, return_when=FIRST_COMPLETED)
+                if done:
+                    finished_rows: list[int] = []
+                    newly_failed_rows: list[int] = []
+                    newly_failed_paths: list[str] = []
+                    for fut in done:
+                        meta = in_flight.pop(fut, None)
+                        res = fut.result()
+                        if meta is not None:
+                            row_i, fpath = meta
+                            finished_rows.append(row_i)
+                            if res is None and not self._cancelled:
+                                newly_failed_rows.append(row_i)
+                                newly_failed_paths.append(fpath)
+                        if res is not None:
+                            batch.append(res)
+                    if finished_rows:
+                        with self._cond:
+                            for row_i in finished_rows:
+                                self._in_flight_rows.discard(row_i)
+                            for row_i in newly_failed_rows:
+                                self._failed_rows.add(row_i)
+                    if newly_failed_paths and not self._cancelled:
+                        self.rows_failed.emit(self.request_id, newly_failed_paths)
                 if len(batch) >= self.batch_size:
                     if self._cancelled:
                         return
                     self.batch_ready.emit(self.request_id, batch)
                     batch = []
-                _refill()
 
         if batch and not self._cancelled:
             self.batch_ready.emit(self.request_id, batch)

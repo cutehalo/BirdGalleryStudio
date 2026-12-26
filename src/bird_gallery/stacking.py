@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import os
 from pathlib import Path
 
 from bird_gallery.models import PhotoRecord
@@ -89,8 +90,9 @@ class PhotoStack:
 
 
 def _pair_group_key(photo: PhotoRecord) -> tuple[str, str]:
-    p = Path(photo.file_path)
-    return (str(p.parent).lower(), p.stem.lower())
+    folder = photo.folder_path or os.path.dirname(photo.file_path)
+    stem, _ext = os.path.splitext(photo.file_name)
+    return (folder.lower(), stem.lower())
 
 
 def _prefer_standard_key(photo: PhotoRecord) -> tuple[int, int, str]:
@@ -186,7 +188,7 @@ def _frame_release_mode(frame: PhotoStack) -> str:
 
 def _frame_camera_key(frame: PhotoStack) -> tuple[str, str]:
     p = frame.primary
-    folder = (p.folder_path or str(Path(p.file_path).parent)).lower()
+    folder = (p.folder_path or os.path.dirname(p.file_path)).lower()
     cam = f"{p.exif.camera_make or ''}|{p.exif.camera_model or ''}".strip().lower()
     return folder, cam
 
@@ -254,6 +256,39 @@ def build_gallery_stacks(
     # Map frame index -> (stack_id, source)
     frame_group: list[tuple[str, str] | None] = [None] * n
 
+    # Pre-cache per-frame metadata ONCE to avoid repeated datetime.fromisoformat & path parsing
+    ts_cache: list[int | None] = [None] * n
+    ts_computed: list[bool] = [False] * n
+    seq_cache: list[int | None] = [_frame_burst_seq(fr) for fr in frames]
+    cam_key_cache: list[tuple[str, str] | None] = [None] * n
+    sort_key_cache: list[tuple[int, int, str] | None] = [None] * n
+
+    def _get_ts(idx: int) -> int | None:
+        if not ts_computed[idx]:
+            ts_cache[idx] = _frame_timestamp_ms(frames[idx])
+            ts_computed[idx] = True
+        return ts_cache[idx]
+
+    def _get_cam_key(idx: int) -> tuple[str, str]:
+        ck = cam_key_cache[idx]
+        if ck is None:
+            ck = _frame_camera_key(frames[idx])
+            cam_key_cache[idx] = ck
+        return ck
+
+    def _get_sort_key(idx: int) -> tuple[int, int, str]:
+        sk = sort_key_cache[idx]
+        if sk is None:
+            ts = _get_ts(idx)
+            sq = seq_cache[idx]
+            sk = (
+                ts if ts is not None else 0,
+                sq if sq is not None else 0,
+                frames[idx].primary.file_name.lower(),
+            )
+            sort_key_cache[idx] = sk
+        return sk
+
     # Tier 1: Manual stacks (highest priority) & explicit ungrouped exclusions
     ungrouped_indices: set[int] = set()
     for i, fr in enumerate(frames):
@@ -269,7 +304,7 @@ def build_gallery_stacks(
             continue
         bgid = _frame_burst_group_id(fr)
         if bgid:
-            folder, _cam = _frame_camera_key(fr)
+            folder, _cam = _get_cam_key(i)
             raw_part = "|raw" if (not stack_jpg_raw and fr.primary.is_raw) else ""
             frame_group[i] = (f"cam:{folder}|{bgid}{raw_part}", "camera")
 
@@ -278,24 +313,24 @@ def build_gallery_stacks(
     for i, fr in enumerate(frames):
         if frame_group[i] is not None or i in ungrouped_indices:
             continue
-        seq = _frame_burst_seq(fr)
+        seq = seq_cache[i]
         rel = _frame_release_mode(fr)
         if seq is not None and _is_continuous_mode(rel):
-            folder, cam = _frame_camera_key(fr)
+            folder, cam = _get_cam_key(i)
             raw_bucket = bool(fr.primary.is_raw) if not stack_jpg_raw else False
             seq_candidates.setdefault((folder, cam, raw_bucket), []).append(i)
 
     for (folder, _cam, _raw_bucket), idxs in seq_candidates.items():
         if len(idxs) < 2:
             continue
-        idxs.sort(key=lambda idx: _frame_sort_within_burst_key(frames[idx]))
+        idxs.sort(key=_get_sort_key)
         run: list[int] = [idxs[0]]
         for idx in idxs[1:]:
             prev_idx = run[-1]
-            prev_seq = _frame_burst_seq(frames[prev_idx]) or 0
-            cur_seq = _frame_burst_seq(frames[idx]) or 0
-            prev_ts = _frame_timestamp_ms(frames[prev_idx])
-            cur_ts = _frame_timestamp_ms(frames[idx])
+            prev_seq = seq_cache[prev_idx] or 0
+            cur_seq = seq_cache[idx] or 0
+            prev_ts = _get_ts(prev_idx)
+            cur_ts = _get_ts(idx)
             within_dt = (
                 prev_ts is not None and cur_ts is not None and 0 <= (cur_ts - prev_ts) <= 3000
             ) or (prev_ts is None or cur_ts is None)
@@ -318,19 +353,19 @@ def build_gallery_stacks(
     for i, fr in enumerate(frames):
         if frame_group[i] is not None or i in ungrouped_indices:
             continue
-        if _frame_timestamp_ms(fr) is not None:
-            folder, cam = _frame_camera_key(fr)
+        if _get_ts(i) is not None:
+            folder, cam = _get_cam_key(i)
             raw_bucket = bool(fr.primary.is_raw) if not stack_jpg_raw else False
             time_candidates.setdefault((folder, cam, raw_bucket), []).append(i)
 
     for (folder, _cam, _raw_bucket), idxs in time_candidates.items():
         if len(idxs) < 2:
             continue
-        idxs.sort(key=lambda idx: _frame_sort_within_burst_key(frames[idx]))
+        idxs.sort(key=_get_sort_key)
         run = [idxs[0]]
+        prev_ts = _get_ts(idxs[0])
         for idx in idxs[1:]:
-            prev_ts = _frame_timestamp_ms(frames[run[-1]])
-            cur_ts = _frame_timestamp_ms(frames[idx])
+            cur_ts = _get_ts(idx)
             if prev_ts is not None and cur_ts is not None and 0 <= (cur_ts - prev_ts) <= gap_ms:
                 run.append(idx)
             else:
@@ -339,6 +374,7 @@ def build_gallery_stacks(
                     for r_i in run:
                         frame_group[r_i] = (sid, "time")
                 run = [idx]
+            prev_ts = cur_ts
         if len(run) >= 2:
             sid = f"time:{folder}|{frames[run[0]].primary.file_path}"
             for r_i in run:
@@ -376,9 +412,9 @@ def build_gallery_stacks(
         emitted_groups.add(sid)
         burst_group_count += 1
 
-        # Order frames chronologically/by sequence inside the burst group
-        group_frames = [frames[k] for k in idxs]
-        group_frames.sort(key=_frame_sort_within_burst_key)
+        # Order frames chronologically/by sequence inside the burst group using cached sort keys
+        ordered_idxs = sorted(idxs, key=_get_sort_key)
+        group_frames = [frames[k] for k in ordered_idxs]
         cover_frame = _choose_burst_cover(group_frames)
 
         if sid in expanded:

@@ -1159,10 +1159,17 @@ class InspectorPanel(QScrollArea):
             count = len(self._selected_photos)
             self.lbl_selection.setText(f"批量选中 {count} 张照片（点击下方操作将同步应用到全部选中项）")
             distinct_sp: list[str] = []
+            seen_sp: set[str] = set()
+            disp_cache: dict[str, str] = {}
+            display_name_for = self.catalog.taxonomy.display_name_for
             for p in self._selected_photos:
                 for s in p.all_species_cn:
-                    disp_s = self.catalog.taxonomy.display_name_for(s)
-                    if disp_s not in distinct_sp:
+                    disp_s = disp_cache.get(s)
+                    if disp_s is None:
+                        disp_s = display_name_for(s)
+                        disp_cache[s] = disp_s
+                    if disp_s not in seen_sp:
+                        seen_sp.add(disp_s)
                         distinct_sp.append(disp_s)
             if len(distinct_sp) == 1:
                 self.lbl_current_species.setText(f"当前鸟种：{distinct_sp[0]}")

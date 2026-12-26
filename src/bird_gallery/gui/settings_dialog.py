@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +32,13 @@ from bird_gallery.birdtrace_ai import (
     get_birdtrace_status,
     import_birdtrace_from_folder,
     uninstall_birdtrace_model,
+)
+from bird_gallery.external_editor import (
+    AUTO_SYNC_EDITED_SETTING_KEY,
+    ExternalEditorConfig,
+    detect_installed_editors,
+    load_external_editors,
+    save_external_editors,
 )
 from bird_gallery.focus_point import (
     FOCUS_SIZE_LARGE,
@@ -137,8 +146,10 @@ class SettingsDialog(QDialog):
         on_clear_skipped_update: Callable[[], None] | None = None,
         on_update_check_result: Callable[[UpdateCheckResult], bool] | None = None,
         on_ai_model_changed: Callable[[], None] | None = None,
+        db=None,
     ) -> None:
         super().__init__(parent)
+        self._db = db
         self._on_toggle_bursts = on_toggle_bursts
         self._on_change_burst_gap_ms = on_change_burst_gap_ms
         self._on_rescan_burst_meta = on_rescan_burst_meta
@@ -582,6 +593,69 @@ class SettingsDialog(QDialog):
         self._refresh_ai_model_status_ui()
         body_v.addWidget(card_ai)
 
+        # ---- Card 3.5: 外部后期软件直连与精修成片回流 (Ctrl+E) ----
+        card_ext, v_ext, ic_ext = self._build_section_card(
+            "external_edit",
+            "外部后期软件直连（Ctrl+E）",
+            "一键送入 PS / DxO / Lightroom，精修导出后自动继承鸟种与地点",
+        )
+        self._section_icon_labels.append(ic_ext)
+
+        ext_row = QWidget()
+        ext_h = QHBoxLayout(ext_row)
+        ext_h.setContentsMargins(0, 0, 0, 0)
+        ext_h.setSpacing(6)
+
+        self.combo_external_editors = QComboBox()
+        self.combo_external_editors.setMinimumWidth(190)
+        ext_h.addWidget(self.combo_external_editors, 1)
+
+        self.btn_ext_set_default = QPushButton("设为默认")
+        self.btn_ext_set_default.setObjectName("SubtleActionBtn")
+        self.btn_ext_set_default.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ext_set_default.clicked.connect(self._handle_ext_set_default)
+        ext_h.addWidget(self.btn_ext_set_default)
+
+        self.btn_ext_add = QPushButton("+ 添加")
+        self.btn_ext_add.setObjectName("SubtleActionBtn")
+        self.btn_ext_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ext_add.clicked.connect(self._handle_ext_add_custom)
+        ext_h.addWidget(self.btn_ext_add)
+
+        self.btn_ext_remove = QPushButton("移除")
+        self.btn_ext_remove.setObjectName("SubtleActionBtn")
+        self.btn_ext_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ext_remove.clicked.connect(self._handle_ext_remove)
+        ext_h.addWidget(self.btn_ext_remove)
+
+        self.btn_ext_rescan = QPushButton("自动探测")
+        self.btn_ext_rescan.setObjectName("SubtleActionBtn")
+        self.btn_ext_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ext_rescan.clicked.connect(self._handle_ext_rescan)
+        ext_h.addWidget(self.btn_ext_rescan)
+
+        self._add_setting_row(
+            v_ext,
+            "已绑定后期软件",
+            "选中照片按 Ctrl+E 或右键即可直接打开默认后期软件（支持添加任意 .exe / .app）。",
+            ext_row,
+        )
+
+        self._add_divider(v_ext)
+        auto_sync_on = True
+        if self._db is not None:
+            auto_sync_on = self._db.get_setting(AUTO_SYNC_EDITED_SETTING_KEY, "1") != "0"
+        self.btn_ext_auto_sync = _make_toggle_button(auto_sync_on)
+        self.btn_ext_auto_sync.toggled.connect(self._handle_ext_auto_sync_toggled)
+        self._add_setting_row(
+            v_ext,
+            "切回窗口自动识别并继承精修成片",
+            "在外部软件导出同主名成片（如 _DxO / -Edit / _精修）后切回鸟羽集，自动继承原片鸟种、地点、标签与相册。",
+            self.btn_ext_auto_sync,
+        )
+        self._refresh_external_editors_ui()
+        body_v.addWidget(card_ext)
+
         # ---- Card 4: 软件更新与维护 ----
         card_upd, v_upd, ic_upd = self._build_section_card(
             "refresh",
@@ -907,6 +981,89 @@ class SettingsDialog(QDialog):
         self._refresh_ai_model_status_ui()
         if self._on_ai_model_changed is not None:
             self._on_ai_model_changed()
+
+    def _refresh_external_editors_ui(self) -> None:
+        self.combo_external_editors.blockSignals(True)
+        self.combo_external_editors.clear()
+        editors = load_external_editors(self._db) if self._db is not None else detect_installed_editors()
+        if not editors:
+            self.combo_external_editors.addItem("暂未检测到后期软件（点击「+ 添加」）", "")
+            self.btn_ext_set_default.setEnabled(False)
+            self.btn_ext_remove.setEnabled(False)
+        else:
+            def_idx = 0
+            for idx, ed in enumerate(editors):
+                tag = " ★默认" if ed.is_default else ""
+                miss = "" if ed.exists() else " [路径缺失]"
+                self.combo_external_editors.addItem(f"{ed.name}{tag}{miss}", ed.editor_id)
+                if ed.is_default:
+                    def_idx = idx
+            self.combo_external_editors.setCurrentIndex(def_idx)
+            self.btn_ext_set_default.setEnabled(True)
+            self.btn_ext_remove.setEnabled(True)
+        self.combo_external_editors.blockSignals(False)
+
+    def _handle_ext_set_default(self) -> None:
+        if self._db is None:
+            return
+        eid = str(self.combo_external_editors.currentData() or "")
+        editors = load_external_editors(self._db)
+        for ed in editors:
+            ed.is_default = (ed.editor_id == eid)
+        save_external_editors(self._db, editors)
+        self._refresh_external_editors_ui()
+
+    def _handle_ext_add_custom(self) -> None:
+        if self._db is None:
+            return
+        flt = "应用程序 (*.exe);;所有文件 (*.*)" if sys.platform.startswith("win") else "应用程序 (*.app *);;所有文件 (*)"
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择外部后期软件可执行程序", "", flt)
+        if not chosen:
+            return
+        p = Path(chosen)
+        editors = load_external_editors(self._db)
+        new_id = f"custom_{len(editors) + 1}_{p.stem.lower()}"
+        for ed in editors:
+            ed.is_default = False
+        editors.append(
+            ExternalEditorConfig(editor_id=new_id, name=p.stem, executable_path=str(p), is_default=True)
+        )
+        save_external_editors(self._db, editors)
+        self._refresh_external_editors_ui()
+
+    def _handle_ext_remove(self) -> None:
+        if self._db is None:
+            return
+        eid = str(self.combo_external_editors.currentData() or "")
+        editors = [ed for ed in load_external_editors(self._db) if ed.editor_id != eid]
+        save_external_editors(self._db, editors)
+        self._refresh_external_editors_ui()
+
+    def _handle_ext_rescan(self) -> None:
+        if self._db is None:
+            return
+        existing = load_external_editors(self._db)
+        existing_paths = {os.path.normcase(os.path.abspath(e.executable_path)) for e in existing}
+        added = 0
+        for det in detect_installed_editors():
+            norm = os.path.normcase(os.path.abspath(det.executable_path))
+            if norm not in existing_paths:
+                det.is_default = (len(existing) == 0)
+                existing.append(det)
+                existing_paths.add(norm)
+                added += 1
+        save_external_editors(self._db, existing)
+        self._refresh_external_editors_ui()
+        QMessageBox.information(
+            self,
+            "自动探测完成",
+            f"新发现 {added} 款外部后期软件（当前共 {len(existing)} 款已绑定）。",
+        )
+
+    def _handle_ext_auto_sync_toggled(self, checked: bool) -> None:
+        _sync_toggle_button_label(self.btn_ext_auto_sync, checked)
+        if self._db is not None:
+            self._db.set_setting(AUTO_SYNC_EDITED_SETTING_KEY, "1" if checked else "0")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._manual_update_worker is not None and self._manual_update_worker.isRunning():

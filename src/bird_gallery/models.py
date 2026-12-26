@@ -353,7 +353,7 @@ class FilterQuery:
     required_tags: list[str] = field(default_factory=list)  # Intersection of trait tag names
     untagged_only: bool = False  # True returns photos with zero trait tags
     sort_by: str = "taken_at_desc"  # taken_at_desc | taken_at_asc | name_asc | rating_desc | confidence_desc | sharpness_desc | id_asc
-    limit: int = 5000
+    limit: int = 1_000_000
     offset: int = 0
 
 

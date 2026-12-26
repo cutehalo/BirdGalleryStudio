@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import replace
 import os
 from pathlib import Path
 import uuid
 
-from PySide6.QtCore import QEasingCurve, QEvent, QFile, QPropertyAnimation, QSize, QTimer, QUrl, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QFile, QPoint, QPropertyAnimation, QRect, QRectF, QSize, QTimer, QUrl, Qt
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -15,6 +16,7 @@ from PySide6.QtGui import (
     QIcon,
     QImage,
     QKeySequence,
+    QPixmap,
     QShortcut,
     QShowEvent,
 )
@@ -57,6 +59,14 @@ from bird_gallery.config import EngineConfig
 from bird_gallery.db import GalleryDatabase
 from bird_gallery.ebird import EBirdLocationService
 from bird_gallery.exporter import ArchiveExporter
+from bird_gallery.external_editor import (
+    AUTO_SYNC_EDITED_SETTING_KEY,
+    ExternalEditorConfig,
+    get_default_external_editor,
+    launch_external_editor,
+    load_external_editors,
+    sync_edited_derivatives,
+)
 from bird_gallery.focus_eval import (
     FocusEvalResult,
     PairedFocusJob,
@@ -77,12 +87,16 @@ from bird_gallery.gui.auto_species_dialog import (
 )
 from bird_gallery.gui.birding_export_dialog import BirdingRecordExportDialog
 from bird_gallery.gui.checklist_dialog import ChecklistManagerDialog
+from bird_gallery.gui.command_palette import CommandPaletteDialog, build_command_palette_entries
 from bird_gallery.gui.compare_dialog import ComparePhotosDialog
 from bird_gallery.gui.field_guide_view import FieldGuideView
+from bird_gallery.gui.floating_dock import SelectionFloatingDock
 from bird_gallery.gui.focus_dialog import FocusBatchDetectWorker, FocusDetectConfigDialog
 from bird_gallery.gui.footprint_report_dialog import FootprintReportDialog
+from bird_gallery.gui.hero_transition import HeroTransitionOverlay, compute_aspect_fit_rect
 from bird_gallery.gui.icons import clear_icon_cache, get_svg_icon
 from bird_gallery.gui.inspector_panel import InspectorPanel
+from bird_gallery.gui.stealth_share_dialog import StealthShareDialog
 from bird_gallery.gui import liquid_glass as _liquid_glass
 from bird_gallery.gui.liquid_glass import LiquidGlassBackdropFrame
 from bird_gallery.gui.motion import (
@@ -122,6 +136,7 @@ from bird_gallery.gui.workers import (
     BurstMetadataBackfillWorker,
     DiskFolderScanWorker,
     ImportFolderWorker,
+    LibraryGridLoadWorker,
     ThumbnailStreamWorker,
     WorkerTracker,
 )
@@ -340,11 +355,14 @@ class MainWindow(QMainWindow):
         self._worker_tracker = WorkerTracker(self)
         self._active_scan_worker: DiskFolderScanWorker | None = None
         self._active_thumb_worker: ThumbnailStreamWorker | None = None
+        self._active_grid_loader: LibraryGridLoadWorker | None = None
         self._import_worker: ImportFolderWorker | None = None
         self._burst_backfill_worker: BurstMetadataBackfillWorker | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
         self._available_update_release: ReleaseInfo | None = None
         self._view_request_id = 0
+        self._grid_loading_total: int = 0
+        self._grid_is_streaming: bool = False
 
         self._base_query = FilterQuery()
         self._current_view_title = "全部照片"
@@ -352,6 +370,7 @@ class MainWindow(QMainWindow):
         self._current_photos: list[PhotoRecord] = []
         self._current_stacks: list[PhotoStack] = []
         self._stack_by_primary_path: dict[str, PhotoStack] = {}
+        self._photo_row_by_path: dict[str, int] = {}
         self._stack_bursts: bool = self.db.get_setting(STACK_BURST_SETTING_KEY, "1") != "0"
         try:
             raw_gap = int(
@@ -389,13 +408,38 @@ class MainWindow(QMainWindow):
         self._active_focus_worker: FocusBatchDetectWorker | None = None
         self._last_unfiltered_records: list[PhotoRecord] = []
         self._session_ai_results: dict[str, SessionAutoSpeciesEntry] = {}
+        self._hero_transition_enabled: bool = (self.db.get_setting("hero_transition_enabled", "1") != "0")
+        self._field_guide_return_species: str = ""
+        self._pending_guide_enter_hero: tuple[QRect, QPixmap] | None = None
+        self._edited_to_source_ids: dict[int, int] = {}
+        self._source_to_edited_ids: dict[int, list[int]] = {}
+        self._pending_external_edit_sources: list[PhotoRecord] = []
+        self._pending_external_edit_preexisting: set[str] = set()
+        self._pending_external_editor_name: str = ""
+        self._refresh_edited_version_maps()
         self._raw_disk_total_count: int = 0
         self._thumb_size = 176
+        self._QIMAGE_CACHE_MAX = 2500
+        self._CARD_ICON_CACHE_MAX = 900
+        self._GRID_FIRST_PAGE_SIZE = 1000
+        self._GRID_STREAM_CHUNK_SIZE = 4000
 
-        # In-memory caches (never block UI thread on disk reads)
-        self._qimage_cache: dict[tuple[str, int], QImage] = {}  # (file_path, box_size) -> pre-scaled QImage
-        self._card_icon_cache: dict[tuple, QIcon] = {}  # bounded rendered QIcon cache for visible rows
+        # True LRU in-memory caches (never clear visible cards on overflow; never block UI thread on disk reads)
+        self._qimage_cache: OrderedDict[tuple[str, int], QImage] = OrderedDict()
+        self._card_icon_cache: OrderedDict[tuple, QIcon] = OrderedDict()
         self._placeholder_cache: dict[tuple, QIcon] = {}
+        self._failed_thumb_paths: set[str] = set()
+        self._thumb_requeue_pending: list[tuple[int, str, str | None]] = []
+        self._thumb_requeue_timer = QTimer(self)
+        self._thumb_requeue_timer.setSingleShot(True)
+        self._thumb_requeue_timer.setInterval(16)
+        self._thumb_requeue_timer.timeout.connect(self._flush_pending_thumb_requeue)
+
+        # Debounced top search box (prevents full SQLite + stack reflow on every keystroke)
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(200)
+        self._search_debounce_timer.timeout.connect(self._reload_grid)
 
         # Performance-guarded burst stack hover-scrub state (max 16 sampled frames, 110ms prefetch debounce)
         self._scrub_row: int = -1
@@ -452,6 +496,10 @@ class MainWindow(QMainWindow):
         self._adjust_grid_cell_spacing()
         if hasattr(self, "_grid_flip_overlay"):
             self._grid_flip_overlay.cancel()
+        if hasattr(self, "_hero_overlay"):
+            self._hero_overlay.cancel()
+        if hasattr(self, "selection_dock"):
+            self.selection_dock.reposition()
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._toast.reposition()
 
@@ -775,6 +823,16 @@ class MainWindow(QMainWindow):
         self.act_watermark_export.triggered.connect(lambda: self.open_watermark_studio())
         self.menu_create_export.addAction(self.act_watermark_export)
 
+        self.act_stealth_share = QAction("社媒分享导出...", self)
+        self.act_stealth_share.setToolTip("手工裁切、实时预览小红书/朋友圈发布效果，清除精确 GPS 并防压糊导出")
+        self.act_stealth_share.triggered.connect(lambda: self.open_stealth_share_dialog())
+        self.menu_create_export.addAction(self.act_stealth_share)
+
+        self.act_sync_edited = QAction("扫描并继承外部精修成片元数据", self)
+        self.act_sync_edited.setToolTip("检查当前目录中 PS / DxO / LR 导出的同主名精修成片，自动继承原片鸟种、地点与标签")
+        self.act_sync_edited.triggered.connect(lambda: self.sync_edited_derivatives_now(silent_if_none=False))
+        self.toolbox_menu.addAction(self.act_sync_edited)
+
         self.act_export = QAction("按鸟种归档导出", self)
         self.act_export.setToolTip("按「目 / 科 / 鸟种」目录结构自动导出已归类鸟片")
         self.act_export.triggered.connect(self._prompt_export_archive)
@@ -850,10 +908,21 @@ class MainWindow(QMainWindow):
         self.search_box.setObjectName("SpotlightSearch")
         self.search_box.setPlaceholderText("搜索鸟种 / 拼音 / 观鸟点 / 文件名...")
         self.search_box.setClearButtonEnabled(True)
-        self.search_box.setMinimumWidth(200)
-        self.search_box.setMaximumWidth(260)
-        self.search_box.textChanged.connect(self._reload_grid)
+        self.search_box.setMinimumWidth(185)
+        self.search_box.setMaximumWidth(240)
+        self.search_box.textChanged.connect(self._on_search_text_changed)
+        self.search_box.returnPressed.connect(self._on_search_return_pressed)
         h_layout.addWidget(self.search_box)
+
+        self.btn_command_palette = QPushButton("Ctrl+K")
+        self.btn_command_palette.setObjectName("SubtleActionBtn")
+        self.btn_command_palette.setFixedHeight(28)
+        self.btn_command_palette.setIconSize(QSize(13, 13))
+        self.btn_command_palette.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_command_palette.setToolTip("打开全局命令与拼音直达浮岛 (Ctrl+K)：搜索命令、鸟种、观鸟点、相册或主题")
+        self.btn_command_palette.clicked.connect(self.open_command_palette)
+        install_tactile_button_motion(self.btn_command_palette, primary=False)
+        h_layout.addWidget(self.btn_command_palette)
 
         self.combo_sort = QComboBox()
         self.combo_sort.addItem("最新拍摄", "taken_at_desc")
@@ -929,6 +998,7 @@ class MainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setObjectName("MainWorkspaceSplitter")
+        splitter.splitterMoved.connect(lambda _pos, _idx: self._on_workspace_splitter_moved())
         shell_layout.addWidget(splitter, 1)
         self.setCentralWidget(root_shell)
 
@@ -1133,6 +1203,13 @@ class MainWindow(QMainWindow):
         self.grid_list.customContextMenuRequested.connect(self._on_grid_context_menu)
         self.grid_list.viewport().installEventFilter(self)
         self._grid_flip_overlay = GridFlipOverlay(self.grid_list)
+        self.selection_dock = SelectionFloatingDock(self.grid_list.viewport())
+        self.selection_dock.auto_species_requested.connect(self.open_auto_species_id_dialog)
+        self.selection_dock.focus_detect_requested.connect(self.open_focus_detect_dialog)
+        self.selection_dock.compare_requested.connect(lambda: self.open_compare_dialog(from_filmstrip=False))
+        self.selection_dock.repository_requested.connect(lambda: self.open_repository_dialog())
+        self.selection_dock.delete_requested.connect(self._dock_delete_selection)
+        self.selection_dock.clear_selection_requested.connect(self.grid_list.clearSelection)
         self.grid_list.verticalScrollBar().valueChanged.connect(
             lambda _v: self._center_sub_header.schedule_bleed_refresh()
         )
@@ -1206,6 +1283,7 @@ class MainWindow(QMainWindow):
             lambda _v: self._center_sub_header.schedule_bleed_refresh()
         )
         self.center_stack.addWidget(self.field_guide_view)
+        self._hero_overlay = HeroTransitionOverlay(self.center_stack)
         self.center_stack.currentChanged.connect(lambda _idx: self._center_sub_header.schedule_bleed_refresh())
 
         splitter.addWidget(center_wrapper)
@@ -1285,6 +1363,12 @@ class MainWindow(QMainWindow):
         sc_settings = QShortcut(QKeySequence("Ctrl+,"), self)
         sc_settings.setContext(Qt.ShortcutContext.WindowShortcut)
         sc_settings.activated.connect(self.open_settings_dialog)
+        sc_cmd_palette = QShortcut(QKeySequence("Ctrl+K"), self)
+        sc_cmd_palette.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_cmd_palette.activated.connect(self.open_command_palette)
+        sc_ext_edit = QShortcut(QKeySequence("Ctrl+E"), self)
+        sc_ext_edit.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_ext_edit.activated.connect(self._shortcut_open_external_editor)
 
     def _refresh_undo_button_ui(self) -> None:
         cnt = self.undo_manager.count
@@ -1377,12 +1461,20 @@ class MainWindow(QMainWindow):
         self._session_ai_results.clear()
         if hasattr(self, "_burst_backfill_timer"):
             self._burst_backfill_timer.stop()
+        if hasattr(self, "_search_debounce_timer"):
+            self._search_debounce_timer.stop()
+        if hasattr(self, "_thumb_requeue_timer"):
+            self._thumb_requeue_timer.stop()
         if hasattr(self, "_scrub_prefetch_timer"):
             self._scrub_prefetch_timer.stop()
         if getattr(self, "_scrub_worker", None) is not None:
             self._scrub_worker.cancel()
         if hasattr(self, "_grid_flip_overlay"):
             self._grid_flip_overlay.cancel()
+        if hasattr(self, "_hero_overlay"):
+            self._hero_overlay.cancel()
+        if hasattr(self, "selection_dock"):
+            self.selection_dock._timer.stop()
         if hasattr(self, "_toast"):
             self._toast._hide_timer.stop()
             self._toast._motion_timer.stop()
@@ -1435,6 +1527,8 @@ class MainWindow(QMainWindow):
         self.lbl_logo.setPixmap(render_brand_logo_pixmap(26))
         self.loupe_widget.apply_theme()
         self.inspector.apply_theme()
+        if hasattr(self, "selection_dock"):
+            self.selection_dock.apply_theme()
         self.navigator.refresh()
 
         # Re-render ONLY visible cached cards lazily with new skin geometry / backdrop (O(1)!)
@@ -1473,6 +1567,8 @@ class MainWindow(QMainWindow):
         self.lbl_logo.setPixmap(render_brand_logo_pixmap(26))
         self.loupe_widget.apply_theme()
         self.inspector.apply_theme()
+        if hasattr(self, "selection_dock"):
+            self.selection_dock.apply_theme()
         self.navigator.refresh()
         self._placeholder_cache.clear()
         self._card_icon_cache.clear()
@@ -1505,6 +1601,8 @@ class MainWindow(QMainWindow):
         self.btn_zen_mode.setIcon(get_svg_icon("sidebar_toggle", color=fg, size=15))
         self.btn_theme_switch.setIcon(get_svg_icon("theme", color=fg, size=14))
         self.btn_settings.setIcon(get_svg_icon("settings", color=fg, size=15))
+        if hasattr(self, "btn_command_palette"):
+            self.btn_command_palette.setIcon(get_svg_icon("command", color=muted, size=13))
 
         if hasattr(self, "btn_manage_species_tags"):
             self.btn_manage_species_tags.setIcon(get_svg_icon("sliders", color=fg, size=13))
@@ -1519,6 +1617,10 @@ class MainWindow(QMainWindow):
         self.menu_create_export.setIcon(get_svg_icon("palette", color=fg, size=15))
         self.act_footprint_report.setIcon(get_svg_icon("footprint", color=fg, size=15))
         self.act_watermark_export.setIcon(get_svg_icon("frame", color=fg, size=15))
+        if hasattr(self, "act_stealth_share"):
+            self.act_stealth_share.setIcon(get_svg_icon("shield", color=fg, size=15))
+        if hasattr(self, "act_sync_edited"):
+            self.act_sync_edited.setIcon(get_svg_icon("external_edit", color=fg, size=15))
         self.act_export.setIcon(get_svg_icon("archive", color=fg, size=15))
         self.act_settings.setIcon(get_svg_icon("settings", color=fg, size=15))
         self.act_ui_studio.setIcon(get_svg_icon("palette", color=fg, size=15))
@@ -1528,6 +1630,15 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText(message)
         if hasattr(self, "_toast"):
             self._toast.show_message(message, duration_ms=duration_ms)
+            self._sync_toast_dock_clearance()
+
+    def _sync_toast_dock_clearance(self) -> None:
+        """Lift floating toast slightly above the multi-select dock so they never collide."""
+        if not hasattr(self, "_toast") or not self._toast.isVisible():
+            return
+        if hasattr(self, "selection_dock") and self.selection_dock._target_visible and self.center_stack.currentIndex() == 0:
+            self._toast.reposition()
+            self._toast.move(self._toast.x(), max(60, self._toast.y() - 56))
 
     def _shortcut_toggle_zen_mode(self) -> None:
         if self._focus_in_text_editor():
@@ -1598,7 +1709,24 @@ class MainWindow(QMainWindow):
         mode_idx: int,
         *,
         preserve_guide_state: dict[str, object] | None = None,
+        animate_hero: bool = True,
     ) -> None:
+        prev_mode = self.center_stack.currentIndex()
+        can_hero = (
+            animate_hero
+            and self._hero_transition_enabled
+            and prev_mode != mode_idx
+            and self.isVisible()
+            and hasattr(self, "_hero_overlay")
+        )
+        grid_to_loupe_hero: tuple[QRect, QPixmap, PhotoRecord] | None = None
+        loupe_to_grid_hero: tuple[QRect, QPixmap, PhotoRecord | None] | None = None
+
+        if can_hero and prev_mode == 0 and mode_idx == 1:
+            grid_to_loupe_hero = self._capture_selected_grid_hero()
+        elif can_hero and prev_mode == 1 and mode_idx == 0:
+            loupe_to_grid_hero = self._capture_current_loupe_hero()
+
         self.center_stack.setCurrentIndex(mode_idx)
         self.btn_mode_grid.setChecked(mode_idx == 0)
         self.btn_mode_loupe.setChecked(mode_idx == 1)
@@ -1625,35 +1753,117 @@ class MainWindow(QMainWindow):
         self.inspector.set_loupe_mode(mode_idx == 1)
         self._sync_species_tag_bar_visibility()
         self._sync_focus_ui_visibility()
+        self._sync_selection_dock()
+
+        if grid_to_loupe_hero is not None:
+            start_rect, pm, photo = grid_to_loupe_hero
+            end_rect = self._compute_loupe_target_rect(photo, pm)
+            if end_rect is not None:
+                self._hero_overlay.start_morph(
+                    pm,
+                    start_rect,
+                    end_rect,
+                    start_radius=10.0,
+                    end_radius=3.0,
+                    duration_ms=170,
+                    solid_backdrop=True,
+                    landing_pulse=False,
+                )
+        elif loupe_to_grid_hero is not None:
+            start_rect, pm, photo = loupe_to_grid_hero
+            end_rect = self._locate_grid_card_rect_for_photo(photo)
+            if end_rect is not None:
+                self._hero_overlay.start_morph(
+                    pm,
+                    start_rect,
+                    end_rect,
+                    start_radius=3.0,
+                    end_radius=10.0,
+                    duration_ms=170,
+                    solid_backdrop=False,
+                    landing_pulse=True,
+                )
 
     def _on_nav_filter_selected(self, query: FilterQuery, title: str) -> None:
         self._disk_preview_mode = False
         self._field_guide_return_state = None
+        self._field_guide_return_species = ""
         self.btn_back_to_guide.setVisible(False)
         self._base_query = query
         self._current_view_title = title
         self._active_tag_filters = []
         self._filter_untagged_only = False
         if self.center_stack.currentIndex() == 2:
-            self._switch_center_mode(0)
+            self._switch_center_mode(0, animate_hero=False)
         self._reload_grid()
 
     def _jump_to_species_photos(self, species_cn: str) -> None:
+        guide_hero = None
+        if self._hero_transition_enabled and self.center_stack.currentIndex() == 2 and self.isVisible():
+            guide_hero = self.field_guide_view.get_species_card_hero_snapshot(species_cn, self.center_stack)
         self._field_guide_return_state = self.field_guide_view.capture_view_state()
+        self._field_guide_return_species = species_cn
         self._disk_preview_mode = False
         aliases = self.taxonomy.aliases_for_cn(species_cn)
         self._base_query = FilterQuery(exact_species_cn=species_cn, exact_species_aliases=aliases)
         self._current_view_title = f"鸟种：{species_cn}"
         self._active_tag_filters = []
         self._filter_untagged_only = False
-        self._switch_center_mode(0)
+        self._switch_center_mode(0, animate_hero=False)
         self._reload_grid()
+        if guide_hero is not None and self._current_photos:
+            start_rect, pm = guide_hero
+            end_rect = self._locate_grid_card_rect_for_photo(self._current_photos[0])
+            if end_rect is not None:
+                self._hero_overlay.start_morph(
+                    pm,
+                    start_rect,
+                    end_rect,
+                    start_radius=12.0,
+                    end_radius=10.0,
+                    duration_ms=195,
+                    scrim_alpha=0.22,
+                    landing_pulse=True,
+                )
 
     def _return_to_field_guide(self) -> None:
         saved = self._field_guide_return_state
+        target_species = self._field_guide_return_species
+        source_hero = None
+        if self._hero_transition_enabled and self.isVisible():
+            cur_mode = self.center_stack.currentIndex()
+            if cur_mode == 0:
+                cap = self._capture_selected_grid_hero(fallback_first=True)
+                if cap is not None:
+                    source_hero = (cap[0], cap[1])
+            elif cur_mode == 1:
+                cap = self._capture_current_loupe_hero()
+                if cap is not None:
+                    source_hero = (cap[0], cap[1])
         self._field_guide_return_state = None
+        self._field_guide_return_species = ""
         self.btn_back_to_guide.setVisible(False)
-        self._switch_center_mode(2, preserve_guide_state=saved)
+        self._switch_center_mode(2, preserve_guide_state=saved, animate_hero=False)
+        if source_hero is not None and target_species:
+            start_rect, pm = source_hero
+
+            def _launch_return_morph() -> None:
+                if self.center_stack.currentIndex() != 2 or not self.isVisible():
+                    return
+                dst = self.field_guide_view.get_species_card_hero_snapshot(target_species, self.center_stack)
+                if dst is not None:
+                    self._hero_overlay.start_morph(
+                        pm,
+                        start_rect,
+                        dst[0],
+                        start_radius=10.0,
+                        end_radius=12.0,
+                        duration_ms=190,
+                        scrim_alpha=0.20,
+                        landing_pulse=True,
+                    )
+
+            QTimer.singleShot(16, _launch_return_morph)
 
     def _batch_assign_species_from_guide(self, species_cn: str) -> None:
         selected = self._get_selected_photos()
@@ -1699,9 +1909,54 @@ class MainWindow(QMainWindow):
         if self._active_scan_worker is not None:
             self._active_scan_worker.cancel()
             self._active_scan_worker = None
+        if self._active_grid_loader is not None:
+            self._active_grid_loader.cancel()
+            self._active_grid_loader = None
+        self._grid_is_streaming = False
+        self._grid_loading_total = 0
         if self._active_thumb_worker is not None:
             self._active_thumb_worker.cancel()
             self._active_thumb_worker = None
+        if hasattr(self, "_thumb_requeue_timer"):
+            self._thumb_requeue_timer.stop()
+        self._thumb_requeue_pending.clear()
+        self._failed_thumb_paths.clear()
+
+    def _get_cached_qimage(self, key: tuple[str, int]) -> QImage | None:
+        img = self._qimage_cache.get(key)
+        if img is not None:
+            self._qimage_cache.move_to_end(key)
+        return img
+
+    def _put_cached_qimage(self, key: tuple[str, int], qimg: QImage) -> None:
+        cache = self._qimage_cache
+        cache[key] = qimg
+        cache.move_to_end(key)
+        while len(cache) > self._QIMAGE_CACHE_MAX:
+            cache.popitem(last=False)
+
+    def _get_cached_card_icon(self, key: tuple) -> QIcon | None:
+        icon = self._card_icon_cache.get(key)
+        if icon is not None:
+            self._card_icon_cache.move_to_end(key)
+        return icon
+
+    def _put_cached_card_icon(self, key: tuple, icon: QIcon) -> None:
+        cache = self._card_icon_cache
+        cache[key] = icon
+        cache.move_to_end(key)
+        while len(cache) > self._CARD_ICON_CACHE_MAX:
+            cache.popitem(last=False)
+
+    def _on_search_text_changed(self, text: str) -> None:
+        if not text.strip():
+            self._search_debounce_timer.start(80)
+        else:
+            self._search_debounce_timer.start(200)
+
+    def _on_search_return_pressed(self) -> None:
+        self._search_debounce_timer.stop()
+        self._reload_grid()
 
     def _apply_photo_stacks(self, raw_records: list[PhotoRecord]) -> tuple[int, int]:
         """Apply Burst stacking to *raw_records* (JPG+RAW pair stacking removed).
@@ -1718,6 +1973,7 @@ class MainWindow(QMainWindow):
         self._current_stacks = stacks
         self._current_photos = [st.primary for st in self._current_stacks]
         self._stack_by_primary_path = {st.primary.file_path: st for st in self._current_stacks}
+        self._photo_row_by_path = {p.file_path: i for i, p in enumerate(self._current_photos)}
         return pair_count, burst_count
 
     def _format_view_count_text(
@@ -1774,6 +2030,7 @@ class MainWindow(QMainWindow):
         )
         return SettingsDialog(
             self,
+            db=self.db,
             stack_bursts=self._stack_bursts,
             burst_gap_ms=self._burst_gap_ms,
             ui_skin=self._ui_skin,
@@ -1964,6 +2221,13 @@ class MainWindow(QMainWindow):
         sel_paths = {anchor_path} if anchor_path else None
         if self._disk_preview_mode and self._raw_disk_records:
             self._rebuild_disk_preview_from_cache(
+                explicit_selected_paths=sel_paths,
+                restore_scroll_y=saved_scroll_y,
+                anchor_path=anchor_path,
+                anchor_viewport_y=anchor_viewport_y,
+            )
+        elif (not self._disk_preview_mode) and self._last_unfiltered_records and (not self._grid_is_streaming):
+            self._rebuild_library_grid_from_cache(
                 explicit_selected_paths=sel_paths,
                 restore_scroll_y=saved_scroll_y,
                 anchor_path=anchor_path,
@@ -2266,6 +2530,31 @@ class MainWindow(QMainWindow):
         if dlg.definitions_modified:
             self._on_photos_modified("✓ 已同步自定义特征标签变更")
 
+    def _rebuild_library_grid_from_cache(
+        self,
+        *,
+        preserve_selection: bool = False,
+        explicit_selected_paths: set[str] | None = None,
+        restore_scroll_y: int | None = None,
+        anchor_path: str | None = None,
+        anchor_viewport_y: int | None = None,
+    ) -> None:
+        """Rebuild stacks & grid in Library Mode from already-loaded RAM records (0ms SQLite overhead)."""
+        filtered_records = self._apply_focus_filter_to_records(self._last_unfiltered_records)
+        pair_count, burst_count = self._apply_photo_stacks(filtered_records)
+        self.lbl_view_header.setText(self._current_view_title)
+        self.lbl_view_count.setText(
+            self._format_view_count_text(len(self._current_photos), len(filtered_records), pair_count, burst_count)
+        )
+        self._refresh_focus_filter_bar()
+        self._populate_grid_items(
+            preserve_selection=preserve_selection,
+            explicit_selected_paths=explicit_selected_paths,
+            restore_scroll_y=restore_scroll_y,
+            anchor_path=anchor_path,
+            anchor_viewport_y=anchor_viewport_y,
+        )
+
     def _reload_grid(
         self,
         *,
@@ -2274,6 +2563,9 @@ class MainWindow(QMainWindow):
         anchor_path: str | None = None,
         anchor_viewport_y: int | None = None,
     ) -> None:
+        if hasattr(self, "_search_debounce_timer"):
+            self._search_debounce_timer.stop()
+
         if self._disk_preview_mode and self._disk_preview_folder:
             self._sync_species_tag_bar_visibility()
             if self._raw_disk_records and (restore_scroll_y is not None or anchor_path is not None):
@@ -2301,6 +2593,7 @@ class MainWindow(QMainWindow):
             else {p.photo_id for p in self._get_selected_photos() if p.photo_id is not None}
         )
 
+        has_more_pages = False
         if self._is_species_classification_view():
             base_query = replace(effective_query, required_tags=[], untagged_only=False)
             base_records = self.db.query_photos(base_query)
@@ -2317,15 +2610,21 @@ class MainWindow(QMainWindow):
             self._active_tag_filters = []
             self._filter_untagged_only = False
             self._sync_species_tag_bar_visibility()
-            raw_records = self.db.query_photos(effective_query)
+            first_limit = min(self._GRID_FIRST_PAGE_SIZE, int(effective_query.limit))
+            first_query = replace(effective_query, limit=first_limit, offset=0)
+            raw_records = self.db.query_photos(first_query)
+            has_more_pages = (len(raw_records) >= first_limit) and (int(effective_query.limit) > first_limit)
 
         self._last_unfiltered_records = list(raw_records)
         filtered_records = self._apply_focus_filter_to_records(raw_records)
         pair_count, burst_count = self._apply_photo_stacks(filtered_records)
         self.lbl_view_header.setText(self._current_view_title)
-        self.lbl_view_count.setText(
-            self._format_view_count_text(len(self._current_photos), len(filtered_records), pair_count, burst_count)
-        )
+        if has_more_pages:
+            self.lbl_view_count.setText(f"已加载 {len(raw_records):,} 张（后台续载中…）")
+        else:
+            self.lbl_view_count.setText(
+                self._format_view_count_text(len(self._current_photos), len(filtered_records), pair_count, burst_count)
+            )
         self._refresh_focus_filter_bar()
         self._populate_grid_items(
             preserve_selection=(explicit_selected_paths is None),
@@ -2335,6 +2634,206 @@ class MainWindow(QMainWindow):
             anchor_path=anchor_path,
             anchor_viewport_y=anchor_viewport_y,
         )
+
+        if has_more_pages:
+            req_id = self._view_request_id
+            self._grid_is_streaming = True
+            self._grid_loading_total = 0
+            loader = LibraryGridLoadWorker(
+                req_id,
+                self.db_path,
+                effective_query,
+                start_offset=len(raw_records),
+                chunk_size=self._GRID_STREAM_CHUNK_SIZE,
+                compute_stacks=self._stack_bursts,
+                stack_bursts=self._stack_bursts,
+                burst_gap_ms=self._burst_gap_ms,
+                expanded_stack_ids=self._expanded_burst_ids,
+                initial_records=raw_records if self._stack_bursts else None,
+            )
+            loader.total_count_ready.connect(self._on_grid_stream_total_ready)
+            loader.chunk_ready.connect(self._on_grid_stream_chunk_ready)
+            loader.progress_loaded.connect(self._on_grid_stream_progress_loaded)
+            loader.full_stacks_ready.connect(self._on_grid_stream_full_stacks_ready)
+            loader.load_failed.connect(self._on_grid_stream_failed)
+            self._active_grid_loader = loader
+            self._worker_tracker.start(loader)
+
+    def _on_grid_stream_total_ready(self, req_id: int, total_count: int) -> None:
+        if req_id != self._view_request_id or self._disk_preview_mode:
+            return
+        self._grid_loading_total = max(len(self._last_unfiltered_records), int(total_count))
+        if self._grid_is_streaming:
+            loaded = len(self._last_unfiltered_records)
+            if self._stack_bursts:
+                self.lbl_view_count.setText(f"已加载 {loaded:,} / 共 {self._grid_loading_total:,} 张（后台连拍归组中…）")
+            else:
+                self.lbl_view_count.setText(f"已加载 {loaded:,} / 共 {self._grid_loading_total:,} 张（后台续载中…）")
+
+    def _on_grid_stream_progress_loaded(self, req_id: int, loaded_raw_count: int) -> None:
+        if req_id != self._view_request_id or self._disk_preview_mode:
+            return
+        tot = max(self._grid_loading_total, int(loaded_raw_count))
+        self.lbl_view_count.setText(f"已读取 {loaded_raw_count:,} / 共 {tot:,} 张（后台连拍归组中…）")
+
+    def _on_grid_stream_chunk_ready(self, req_id: int, chunk_obj: object, is_done: bool) -> None:
+        if req_id != self._view_request_id or self._disk_preview_mode:
+            return
+        chunk: list[PhotoRecord] = chunk_obj  # type: ignore[assignment]
+        if chunk:
+            self._last_unfiltered_records.extend(chunk)
+            filtered_chunk = self._apply_focus_filter_to_records(chunk)
+            if filtered_chunk:
+                old_len = len(self._current_photos)
+                new_stacks = [PhotoStack(primary=p, members=[p]) for p in filtered_chunk]
+                self._grid_model.begin_external_append(old_len, len(filtered_chunk))
+                self._filmstrip_model.begin_external_append(old_len, len(filtered_chunk))
+                self._current_stacks.extend(new_stacks)
+                self._current_photos.extend(filtered_chunk)
+                for offset_i, st in enumerate(new_stacks):
+                    row_i = old_len + offset_i
+                    self._stack_by_primary_path[st.primary.file_path] = st
+                    self._photo_row_by_path[st.primary.file_path] = row_i
+                self._grid_model.end_external_append()
+                self._filmstrip_model.end_external_append()
+
+                # Decode newly appended rows ONLY if they fall within the active padded viewport window
+                vis_start, vis_end = self.grid_list.visible_row_range()
+                if vis_end >= vis_start and old_len <= vis_end + 112:
+                    self._schedule_viewport_thumbnails(vis_start, vis_end)
+
+        if is_done:
+            self._grid_is_streaming = False
+            self._active_grid_loader = None
+            raw_cnt = len(self._apply_focus_filter_to_records(self._last_unfiltered_records)) if self._focus_filter != "all" else len(self._last_unfiltered_records)
+            self.lbl_view_count.setText(
+                self._format_view_count_text(len(self._current_photos), raw_cnt, 0, 0)
+            )
+            self._refresh_focus_filter_bar()
+        else:
+            tot = max(self._grid_loading_total, len(self._last_unfiltered_records))
+            self.lbl_view_count.setText(
+                f"已加载 {len(self._last_unfiltered_records):,} / 共 {tot:,} 张（后台续载中…）"
+            )
+
+    def _on_grid_stream_full_stacks_ready(
+        self,
+        req_id: int,
+        raw_obj: object,
+        stacks_obj: object,
+        pair_count: int,
+        burst_count: int,
+    ) -> None:
+        if req_id != self._view_request_id or self._disk_preview_mode:
+            return
+        all_raw: list[PhotoRecord] = raw_obj  # type: ignore[assignment]
+        precomputed_stacks: list[PhotoStack] = stacks_obj  # type: ignore[assignment]
+        self._grid_is_streaming = False
+        self._active_grid_loader = None
+
+        live_scroll_y = self.grid_list.verticalScrollBar().value()
+        prev_selected_ids = {p.photo_id for p in self._get_selected_photos() if p.photo_id is not None}
+
+        self._last_unfiltered_records = list(all_raw)
+        if self._focus_filter != "all":
+            filtered_records = self._apply_focus_filter_to_records(all_raw)
+            pair_count, burst_count = self._apply_photo_stacks(filtered_records)
+        else:
+            filtered_records = all_raw
+            self._current_stacks = precomputed_stacks
+            self._current_photos = [st.primary for st in precomputed_stacks]
+            self._stack_by_primary_path = {st.primary.file_path: st for st in precomputed_stacks}
+            self._photo_row_by_path = {p.file_path: i for i, p in enumerate(self._current_photos)}
+
+        self.lbl_view_header.setText(self._current_view_title)
+        self.lbl_view_count.setText(
+            self._format_view_count_text(len(self._current_photos), len(filtered_records), pair_count, burst_count)
+        )
+        self._refresh_focus_filter_bar()
+        self._populate_grid_items(
+            preserve_selection=True,
+            explicit_selected_ids=prev_selected_ids,
+            restore_scroll_y=live_scroll_y,
+        )
+
+    def _on_grid_stream_failed(self, req_id: int, _err: str) -> None:
+        if req_id != self._view_request_id:
+            return
+        self._grid_is_streaming = False
+        self._active_grid_loader = None
+        self.lbl_view_count.setText(
+            self._format_view_count_text(len(self._current_photos), len(self._last_unfiltered_records), 0, 0)
+        )
+
+    def _enqueue_thumb_tasks_live(
+        self,
+        tasks: list[tuple[int, str, str | None]],
+        box_size: int,
+    ) -> None:
+        """Feed tasks into the running viewport ThumbnailStreamWorker, or spin up one if idle/exited."""
+        if not tasks:
+            return
+        w = self._active_thumb_worker
+        if w is not None:
+            try:
+                if w.isRunning() and w.request_id == self._view_request_id and w.box_size == box_size:
+                    w.enqueue_tasks(tasks)
+                    return
+            except RuntimeError:
+                self._active_thumb_worker = None
+        vis_start, vis_end = self.grid_list.visible_row_range()
+        if vis_end < vis_start:
+            vis_start, vis_end = 0, 36
+        worker = ThumbnailStreamWorker(
+            self._view_request_id,
+            tasks,
+            box_size=box_size,
+            disk_cache_dir=self.thumbnail_dir / "_disk_preview",
+            batch_size=8,
+            priority_range=(vis_start, vis_end + 16),
+            viewport_only=True,
+        )
+        worker.batch_ready.connect(self._on_thumb_batch_ready)
+        worker.rows_failed.connect(self._on_thumb_rows_failed)
+        self._active_thumb_worker = worker
+        self._worker_tracker.start(worker)
+
+    def _on_thumb_rows_failed(self, req_id: int, paths_obj: object) -> None:
+        if req_id != self._view_request_id:
+            return
+        paths: list[str] = paths_obj  # type: ignore[assignment]
+        if paths:
+            self._failed_thumb_paths.update(paths)
+
+    def _ensure_row_thumb_queued(self, row: int, photo: PhotoRecord, box_size: int) -> None:
+        """Ensure an LRU-evicted or newly visible row is queued for background decode."""
+        if not self._current_photos or photo.file_path in self._failed_thumb_paths:
+            return
+        task = (row, photo.file_path, photo.thumbnail_path)
+        w = self._active_thumb_worker
+        if w is not None:
+            try:
+                if w.isRunning() and w.request_id == self._view_request_id and w.box_size == box_size:
+                    w.enqueue_tasks([task])
+                    return
+            except RuntimeError:
+                self._active_thumb_worker = None
+        self._thumb_requeue_pending.append(task)
+        if not self._thumb_requeue_timer.isActive():
+            self._thumb_requeue_timer.start()
+
+    def _flush_pending_thumb_requeue(self) -> None:
+        if not self._thumb_requeue_pending or not self._current_photos:
+            self._thumb_requeue_pending.clear()
+            return
+        avail_img_box = max(64, self._thumb_size - 8)
+        dedup: dict[int, tuple[int, str, str | None]] = {}
+        for row_i, fp, tp in self._thumb_requeue_pending:
+            if (fp, avail_img_box) not in self._qimage_cache:
+                dedup[row_i] = (row_i, fp, tp)
+        self._thumb_requeue_pending.clear()
+        if dedup:
+            self._enqueue_thumb_tasks_live(list(dedup.values()), avail_img_box)
 
     def _make_card_icon(self, photo: PhotoRecord, qimg: QImage | None) -> QIcon:
         sp_list = (
@@ -2352,6 +2851,7 @@ class MainWindow(QMainWindow):
         fres = self._get_focus_result(photo.file_path)
         f_verdict = fres.verdict if fres is not None else ""
         f_badge = fres.compact_card_badge if fres is not None else ""
+        is_edited = bool(photo.photo_id is not None and photo.photo_id in self._edited_to_source_ids)
         if qimg is None:
             pkey = (
                 self._thumb_size,
@@ -2367,6 +2867,7 @@ class MainWindow(QMainWindow):
                 False,
                 f_verdict,
                 f_badge,
+                is_edited,
             )
             cached = self._placeholder_cache.get(pkey)
             if cached is not None:
@@ -2387,6 +2888,7 @@ class MainWindow(QMainWindow):
                 placeholder_text="加载预览…",
                 focus_verdict=f_verdict,
                 focus_badge=f_badge,
+                is_edited=is_edited,
             )
             icon = QIcon(pix)
             self._placeholder_cache[pkey] = icon
@@ -2407,12 +2909,70 @@ class MainWindow(QMainWindow):
             crop_fill=False,
             focus_verdict=f_verdict,
             focus_badge=f_badge,
+            is_edited=is_edited,
         )
         return QIcon(pix)
 
+    def _collect_viewport_thumb_tasks(
+        self,
+        first_row: int,
+        last_row: int,
+        box_size: int,
+        *,
+        pad_before: int = 32,
+        pad_after: int = 112,
+    ) -> list[tuple[int, str, str | None]]:
+        """Collect missing thumbnail tasks strictly inside the O(1) padded viewport window."""
+        n = len(self._current_photos)
+        if n <= 0:
+            return []
+        lo = max(0, int(first_row) - pad_before)
+        hi = min(n - 1, max(int(first_row), int(last_row)) + pad_after)
+        qcache = self._qimage_cache
+        failed = self._failed_thumb_paths
+        tasks: list[tuple[int, str, str | None]] = []
+        for idx in range(lo, hi + 1):
+            photo = self._current_photos[idx]
+            if photo.file_path in failed:
+                continue
+            if (photo.file_path, box_size) not in qcache:
+                tasks.append((idx, photo.file_path, photo.thumbnail_path))
+        return tasks
+
+    def _schedule_viewport_thumbnails(self, first_row: int, last_row: int) -> None:
+        """Keep visible & nearby rows decoded on demand without ever queuing offscreen thousands."""
+        if not self._current_photos:
+            return
+        avail_img_box = max(64, self._thumb_size - 8)
+        missing = self._collect_viewport_thumb_tasks(first_row, last_row, avail_img_box)
+        w = self._active_thumb_worker
+        if w is not None:
+            try:
+                if w.isRunning() and w.request_id == self._view_request_id and w.box_size == avail_img_box:
+                    w.set_priority_range(first_row, last_row)
+                    if missing:
+                        w.enqueue_tasks(missing)
+                    return
+            except RuntimeError:
+                self._active_thumb_worker = None
+        if not missing:
+            return
+        worker = ThumbnailStreamWorker(
+            self._view_request_id,
+            missing,
+            box_size=avail_img_box,
+            disk_cache_dir=self.thumbnail_dir / "_disk_preview",
+            batch_size=8,
+            priority_range=(first_row, last_row),
+            viewport_only=True,
+        )
+        worker.batch_ready.connect(self._on_thumb_batch_ready)
+        worker.rows_failed.connect(self._on_thumb_rows_failed)
+        self._active_thumb_worker = worker
+        self._worker_tracker.start(worker)
+
     def _on_grid_viewport_rows_changed(self, first_row: int, last_row: int) -> None:
-        if self._active_thumb_worker is not None and self._active_thumb_worker.isRunning():
-            self._active_thumb_worker.set_priority_range(first_row, last_row)
+        self._schedule_viewport_thumbnails(first_row, last_row)
 
     @staticmethod
     def _sample_burst_frames(stack: PhotoStack, max_samples: int = 16) -> list[tuple[int, PhotoRecord]]:
@@ -2544,6 +3104,7 @@ class MainWindow(QMainWindow):
             disk_cache_dir=self.thumbnail_dir / "_disk_preview",
             batch_size=4,
             priority_range=(0, len(missing)),
+            viewport_only=False,
         )
         worker.batch_ready.connect(self._on_scrub_prefetch_batch_ready)
         self._scrub_worker = worker
@@ -2553,24 +3114,22 @@ class MainWindow(QMainWindow):
         if req_id != self._scrub_prefetch_req_id or self._scrub_row < 0 or not self._scrub_sampled_frames:
             return
         avail_img_box = max(64, self._thumb_size - 8)
-        if len(self._qimage_cache) > 2500:
-            self._qimage_cache.clear()
-            self._card_icon_cache.clear()
         for sample_idx, resolved_thumb, qimg in batch:
             if not (0 <= sample_idx < len(self._scrub_sampled_frames)):
                 continue
             _orig_num, fp = self._scrub_sampled_frames[sample_idx]
             if resolved_thumb and (not fp.thumbnail_path or not Path(fp.thumbnail_path).exists()):
                 fp.thumbnail_path = resolved_thumb
-            self._qimage_cache[(fp.file_path, avail_img_box)] = qimg
+            self._put_cached_qimage((fp.file_path, avail_img_box), qimg)
         if 0 <= self._scrub_row < len(self._current_photos):
             self._grid_model.notify_rows_icon_changed([self._scrub_row])
 
     def _provide_virtual_card_icon(self, row: int, photo: PhotoRecord) -> QIcon:
         """Lazily build and cache card QIcons ONLY for rows currently visible inside Qt's viewport."""
         avail_img_box = max(64, self._thumb_size - 8)
-        qimg = self._qimage_cache.get((photo.file_path, avail_img_box))
+        qimg = self._get_cached_qimage((photo.file_path, avail_img_box))
         if qimg is None:
+            self._ensure_row_thumb_queued(row, photo, avail_img_box)
             return self._make_card_icon(photo, None)
 
         sp_list = (
@@ -2641,14 +3200,13 @@ class MainWindow(QMainWindow):
             False,
             f_verdict,
             f_badge,
+            bool(photo.photo_id is not None and photo.photo_id in self._edited_to_source_ids),
         )
-        cached = self._card_icon_cache.get(ckey)
+        cached = self._get_cached_card_icon(ckey)
         if cached is not None:
             return cached
-        if len(self._card_icon_cache) > 800:
-            self._card_icon_cache.clear()
         icon = self._make_card_icon(photo, qimg)
-        self._card_icon_cache[ckey] = icon
+        self._put_cached_card_icon(ckey, icon)
         return icon
 
     def _provide_virtual_card_tooltip(self, _row: int, photo: PhotoRecord) -> str:
@@ -2717,36 +3275,33 @@ class MainWindow(QMainWindow):
         # Ensure exact final item geometry & scrollbar range immediately (SinglePass layout)
         self.grid_list.doItemsLayout()
 
-        avail_img_box = max(64, self._thumb_size - 8)
-        qcache = self._qimage_cache
-        pending_thumb_tasks: list[tuple[int, str, str | None]] = []
         rows_to_select: list[int] = []
         first_selected_row = -1
         anchor_new_row = -1
+        need_match = bool(prev_paths or prev_ids or anchor_path)
 
-        for idx, photo in enumerate(self._current_photos):
-            if (photo.file_path, avail_img_box) not in qcache:
-                pending_thumb_tasks.append((idx, photo.file_path, photo.thumbnail_path))
-            if anchor_path and photo.file_path == anchor_path and anchor_new_row < 0:
-                anchor_new_row = idx
-            matched = False
-            if prev_paths and photo.file_path in prev_paths:
-                matched = True
-            elif prev_ids and photo.photo_id is not None and photo.photo_id in prev_ids:
-                matched = True
-            else:
-                st = self._stack_by_primary_path.get(photo.file_path)
-                if st is not None:
-                    if prev_paths and any(m.file_path in prev_paths for m in st.members):
-                        matched = True
-                    elif prev_ids and any(m.photo_id is not None and m.photo_id in prev_ids for m in st.members):
-                        matched = True
-                    if anchor_path and anchor_new_row < 0 and any(m.file_path == anchor_path for m in st.members):
-                        anchor_new_row = idx
-            if matched:
-                rows_to_select.append(idx)
-                if first_selected_row < 0:
-                    first_selected_row = idx
+        if need_match:
+            for idx, photo in enumerate(self._current_photos):
+                if anchor_path and photo.file_path == anchor_path and anchor_new_row < 0:
+                    anchor_new_row = idx
+                matched = False
+                if prev_paths and photo.file_path in prev_paths:
+                    matched = True
+                elif prev_ids and photo.photo_id is not None and photo.photo_id in prev_ids:
+                    matched = True
+                else:
+                    st = self._stack_by_primary_path.get(photo.file_path)
+                    if st is not None:
+                        if prev_paths and any(m.file_path in prev_paths for m in st.members):
+                            matched = True
+                        elif prev_ids and any(m.photo_id is not None and m.photo_id in prev_ids for m in st.members):
+                            matched = True
+                        if anchor_path and anchor_new_row < 0 and any(m.file_path == anchor_path for m in st.members):
+                            anchor_new_row = idx
+                if matched:
+                    rows_to_select.append(idx)
+                    if first_selected_row < 0:
+                        first_selected_row = idx
 
         if rows_to_select:
             self.grid_list.select_rows_batch(rows_to_select, clear_first=True)
@@ -2772,30 +3327,16 @@ class MainWindow(QMainWindow):
         self._syncing_selection = False
         self._on_grid_selection_changed()
 
-        if pending_thumb_tasks:
+        if self._current_photos:
             vis_start, vis_end = self.grid_list.visible_row_range()
             if vis_end < vis_start:
                 vis_start, vis_end = 0, 36
-            worker = ThumbnailStreamWorker(
-                req_id,
-                pending_thumb_tasks,
-                box_size=avail_img_box,
-                disk_cache_dir=self.thumbnail_dir / "_disk_preview",
-                batch_size=8,
-                priority_range=(vis_start, vis_end + 16),
-            )
-            worker.batch_ready.connect(self._on_thumb_batch_ready)
-            self._active_thumb_worker = worker
-            self._worker_tracker.start(worker)
+            self._schedule_viewport_thumbnails(vis_start, vis_end)
 
     def _on_thumb_batch_ready(self, req_id: int, batch: list[tuple[int, str, QImage]]) -> None:
         if req_id != self._view_request_id:
             return
         avail_img_box = max(64, self._thumb_size - 8)
-        # Bound RAM cache size to prevent excessive memory growth
-        if len(self._qimage_cache) > 2500:
-            self._qimage_cache.clear()
-            self._card_icon_cache.clear()
 
         updated_rows: list[int] = []
         for row_idx, resolved_thumb, qimg in batch:
@@ -2804,7 +3345,7 @@ class MainWindow(QMainWindow):
             photo = self._current_photos[row_idx]
             if resolved_thumb and (not photo.thumbnail_path or not Path(photo.thumbnail_path).exists()):
                 photo.thumbnail_path = resolved_thumb
-            self._qimage_cache[(photo.file_path, avail_img_box)] = qimg
+            self._put_cached_qimage((photo.file_path, avail_img_box), qimg)
             updated_rows.append(row_idx)
 
         if updated_rows:
@@ -2815,15 +3356,12 @@ class MainWindow(QMainWindow):
 
     def _get_selected_primaries(self, *, from_filmstrip: bool = False) -> list[PhotoRecord]:
         widget = self.filmstrip if from_filmstrip else self.grid_list
-        selected_items = widget.selectedItems()
-        out: list[PhotoRecord] = []
-        for it in selected_items:
-            idx = it.data(Qt.ItemDataRole.UserRole)
-            if isinstance(idx, int) and 0 <= idx < len(self._current_photos):
-                out.append(self._current_photos[idx])
+        rows = widget.selected_rows()
+        n = len(self._current_photos)
+        out = [self._current_photos[r] for r in rows if 0 <= r < n]
         if from_filmstrip and not out:
             row = self.filmstrip.currentRow()
-            if 0 <= row < len(self._current_photos):
+            if 0 <= row < n:
                 out.append(self._current_photos[row])
         return out
 
@@ -2839,15 +3377,14 @@ class MainWindow(QMainWindow):
 
         if selected:
             first = selected[0]
-            try:
-                row = self._current_photos.index(first)
+            row = self._photo_row_by_path.get(first.file_path)
+            if row is not None and 0 <= row < len(self._current_photos):
                 self._syncing_selection = True
                 self.filmstrip.setCurrentRow(row)
                 self._syncing_selection = False
-            except ValueError:
-                pass
             if self.center_stack.currentIndex() == 1:
                 self._refresh_loupe_from_selection()
+        self._sync_selection_dock()
 
     def _get_filmstrip_selected_photos(self) -> list[PhotoRecord]:
         primaries = self._get_selected_primaries(from_filmstrip=True)
@@ -2861,15 +3398,13 @@ class MainWindow(QMainWindow):
             return
         self._syncing_selection = True
         try:
-            self.grid_list.clearSelection()
-            for rec in selected:
-                try:
-                    idx = self._current_photos.index(rec)
-                except ValueError:
-                    continue
-                item = self.grid_list.item(idx)
-                if item is not None:
-                    item.setSelected(True)
+            row_map = self._photo_row_by_path
+            target_rows = [
+                row_map[rec.file_path]
+                for rec in selected
+                if rec.file_path in row_map
+            ]
+            self.grid_list.select_rows_batch(target_rows, clear_first=True)
         finally:
             self._syncing_selection = False
         self.inspector.set_selected_photos(selected)
@@ -3326,10 +3861,11 @@ class MainWindow(QMainWindow):
         self.grid_list.clear()
         self.filmstrip.clear()
         self._current_photos = []
+        self._photo_row_by_path = {}
         self.lbl_view_header.setText(f"🖴 正在快速扫描目录：{folder} ...")
         self.lbl_view_count.setText("读取中...")
 
-        worker = DiskFolderScanWorker(req_id, folder, self.db_path, max_items=500)
+        worker = DiskFolderScanWorker(req_id, folder, self.db_path, max_items=20_000)
         worker.folder_scanned.connect(self._on_disk_folder_scanned)
         worker.scan_failed.connect(self._on_disk_scan_failed)
         self._active_scan_worker = worker
@@ -3451,6 +3987,7 @@ class MainWindow(QMainWindow):
                     self._raw_disk_total_count = 0
                     self._current_stacks = []
                     self._current_photos = []
+                    self._photo_row_by_path = {}
                     self._stack_by_primary_path = {}
                     self.grid_list.clear()
                     self.filmstrip.clear()
@@ -3586,6 +4123,16 @@ class MainWindow(QMainWindow):
         act_wm.triggered.connect(lambda: self.open_watermark_studio(primaries))
         menu.addAction(act_wm)
 
+        share_label = (
+            f"📤 社媒分享导出 ({len(primaries)} 张)..."
+            if len(primaries) > 1
+            else "📤 社媒分享导出..."
+        )
+        act_share = QAction(share_label, self)
+        act_share.triggered.connect(lambda: self.open_stealth_share_dialog(primaries))
+        menu.addAction(act_share)
+
+        self._append_external_editor_menu(menu, primaries)
         self._append_repository_ingest_menu(menu, selected)
 
         menu.addSeparator()
@@ -3649,6 +4196,15 @@ class MainWindow(QMainWindow):
         act_wm = QAction(wm_label, self)
         act_wm.triggered.connect(lambda: self.open_watermark_studio(primaries))
         menu.addAction(act_wm)
+        share_label = (
+            f"📤 社媒分享导出 ({len(primaries)} 张)..."
+            if len(primaries) > 1
+            else "📤 社媒分享导出..."
+        )
+        act_share = QAction(share_label, self)
+        act_share.triggered.connect(lambda: self.open_stealth_share_dialog(primaries))
+        menu.addAction(act_share)
+        self._append_external_editor_menu(menu, primaries)
         self._append_repository_ingest_menu(menu, selected)
         menu.addSeparator()
         del_label = (
@@ -4631,3 +5187,367 @@ class MainWindow(QMainWindow):
         dlg.exec()
         # Keep Inspector region selector & cached results synced after closing the review dialog
         self.inspector.sync_cached_ai_results_for_current()
+
+    # ---------------- UX Preview Branch: Command Palette, Floating Dock & Hero Morph ----------------
+
+    def open_command_palette(self) -> CommandPaletteDialog:
+        """Open Ctrl+K Spotlight / Raycast global command & pinyin jump palette (reuses cached dialog)."""
+        selected = (
+            self._get_selected_photos()
+            if self.center_stack.currentIndex() == 0
+            else self._get_filmstrip_selected_photos()
+        )
+        entries, dyn_provider = build_command_palette_entries(self)
+        stickers = getattr(self.navigator, "_stickers", None)
+        dlg = getattr(self, "_cached_command_palette", None)
+        if dlg is None:
+            dlg = CommandPaletteDialog(
+                self,
+                static_entries=entries,
+                dynamic_species_provider=dyn_provider,
+                selected_count=len(selected),
+                sticker_provider=stickers,
+            )
+            self._cached_command_palette = dlg
+        else:
+            dlg.refresh_context(
+                static_entries=entries,
+                dynamic_species_provider=dyn_provider,
+                selected_count=len(selected),
+                sticker_provider=stickers,
+            )
+        self._active_command_palette = dlg
+        dlg.exec()
+        return dlg
+
+    def set_hero_transition_enabled(self, enabled: bool) -> None:
+        self._hero_transition_enabled = bool(enabled)
+        self.db.set_setting("hero_transition_enabled", "1" if self._hero_transition_enabled else "0")
+        self._notify_toast(
+            "✓ 已开启共享元素飞入转场动画" if self._hero_transition_enabled else "已关闭共享元素飞入转场动画"
+        )
+
+    def _on_workspace_splitter_moved(self) -> None:
+        self._adjust_grid_cell_spacing()
+        if hasattr(self, "selection_dock"):
+            self.selection_dock.reposition()
+
+    def _sync_selection_dock(self) -> None:
+        if not hasattr(self, "selection_dock"):
+            return
+        in_grid = self.center_stack.currentIndex() == 0
+        selected = self._get_selected_photos() if in_grid else []
+        self.selection_dock.update_selection(
+            len(selected),
+            visible_context=in_grid,
+        )
+        self._sync_toast_dock_clearance()
+
+    def _dock_delete_selection(self) -> None:
+        selected = self._get_selected_photos()
+        primaries = self._get_selected_primaries(from_filmstrip=False)
+        if selected:
+            self._delete_photos_to_trash(selected, warning_note=self._burst_delete_warning(primaries))
+            self._sync_selection_dock()
+
+    def _pixmap_for_hero_photo(self, photo: PhotoRecord) -> QPixmap:
+        # 1. Instant lookup from pre-scaled in-memory QImage cache (0ms, zero disk I/O)
+        for box in (self._thumb_size, 176, 128, 96):
+            qimg = self._qimage_cache.get((photo.file_path, box))
+            if qimg is not None and not qimg.isNull():
+                return QPixmap.fromImage(qimg)
+        for (fp, _b), qimg in self._qimage_cache.items():
+            if fp == photo.file_path and not qimg.isNull():
+                return QPixmap.fromImage(qimg)
+        # 2. Fast thumbnail-only fallback (NEVER synchronously decode a huge 26MP original photo on UI thread!)
+        if photo.thumbnail_path and Path(photo.thumbnail_path).exists():
+            pm = QPixmap(str(photo.thumbnail_path))
+            if not pm.isNull():
+                if pm.width() > 640 or pm.height() > 640:
+                    pm = pm.scaled(640, 640, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
+                return pm
+        return QPixmap()
+
+    def _grid_card_image_rect_in_stack(self, row: int) -> QRect | None:
+        if not (0 <= row < len(self._current_photos)):
+            return None
+        vp = self.grid_list.viewport()
+        if vp is None:
+            return None
+        it = self.grid_list.item(row)
+        if it is None:
+            return None
+        rect = self.grid_list.visualItemRect(it)
+        if not rect.isValid() or not rect.intersects(vp.rect()):
+            return None
+        # Focus on the square thumbnail area of the grid card (excluding filename footer)
+        s = min(self._thumb_size, max(48, rect.width() - 14), max(48, rect.height() - 34))
+        x_off = (rect.width() - s) // 2
+        img_local = QRect(rect.left() + x_off, rect.top() + 6, s, s)
+        tl = vp.mapTo(self.center_stack, img_local.topLeft())
+        return QRect(tl, img_local.size())
+
+    def _capture_selected_grid_hero(self, *, fallback_first: bool = False) -> tuple[QRect, QPixmap, PhotoRecord] | None:
+        primaries = self._get_selected_primaries(from_filmstrip=False)
+        target_photo = primaries[0] if primaries else (self._current_photos[0] if (fallback_first and self._current_photos) else None)
+        if target_photo is None:
+            return None
+        try:
+            row = self._current_photos.index(target_photo)
+        except ValueError:
+            return None
+        rect = self._grid_card_image_rect_in_stack(row)
+        if rect is None:
+            return None
+        pm = self._pixmap_for_hero_photo(target_photo)
+        if pm.isNull():
+            return None
+        return rect, pm, target_photo
+
+    def _capture_current_loupe_hero(self) -> tuple[QRect, QPixmap, PhotoRecord | None] | None:
+        vp = self.loupe_widget.canvas.viewport()
+        if vp is None or not vp.isVisible():
+            return None
+        pm = self.loupe_widget.canvas._pixmap_item.pixmap()
+        if pm.isNull():
+            return None
+        tl = vp.mapTo(self.center_stack, QPoint(0, 0))
+        vp_in_stack = QRectF(float(tl.x()), float(tl.y()), float(vp.width()), float(vp.height()))
+        fit_r = compute_aspect_fit_rect(vp_in_stack, pm.width(), pm.height(), margin=8.0)
+        cur_row = self.filmstrip.currentRow()
+        photo = self._current_photos[cur_row] if (0 <= cur_row < len(self._current_photos)) else None
+        return fit_r.toRect(), pm, photo
+
+    def _compute_loupe_target_rect(self, photo: PhotoRecord, fallback_pm: QPixmap) -> QRect | None:
+        vp = self.loupe_widget.canvas.viewport()
+        if vp is None:
+            return None
+        tl = vp.mapTo(self.center_stack, QPoint(0, 0))
+        w = vp.width() if vp.width() > 40 else max(300, self.center_stack.width() - 16)
+        h = vp.height() if vp.height() > 40 else max(240, self.center_stack.height() - 156)
+        vp_in_stack = QRectF(float(tl.x()), float(tl.y()), float(w), float(h))
+        iw = int(photo.width or 0) or fallback_pm.width()
+        ih = int(photo.height or 0) or fallback_pm.height()
+        return compute_aspect_fit_rect(vp_in_stack, iw, ih, margin=10.0).toRect()
+
+    def _locate_grid_card_rect_for_photo(self, photo: PhotoRecord | None) -> QRect | None:
+        if photo is None or not self._current_photos:
+            return None
+        row = -1
+        for i, rec in enumerate(self._current_photos):
+            if rec.file_path == photo.file_path:
+                row = i
+                break
+        if row < 0:
+            row = 0
+        it = self.grid_list.item(row)
+        if it is not None:
+            self.grid_list.scrollToItem(it)
+        return self._grid_card_image_rect_in_stack(row)
+
+    # ---------------- Feature #1: External Editor Round-Trip & Auto-Inherit ----------------
+
+    def _refresh_edited_version_maps(self) -> None:
+        try:
+            self._edited_to_source_ids, self._source_to_edited_ids = self.db.get_edited_version_maps()
+        except Exception:
+            self._edited_to_source_ids, self._source_to_edited_ids = {}, {}
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self._pending_external_edit_sources
+            and self.db.get_setting(AUTO_SYNC_EDITED_SETTING_KEY, "1") != "0"
+        ):
+            QTimer.singleShot(300, lambda: self.sync_edited_derivatives_now(silent_if_none=True))
+
+    def _shortcut_open_external_editor(self) -> None:
+        if self._focus_in_text_editor():
+            return
+        if self.center_stack.currentIndex() in (0, 1):
+            self.open_in_external_editor()
+
+    def _append_external_editor_menu(self, menu: QMenu, primaries: list[PhotoRecord]) -> None:
+        if not primaries:
+            return
+        menu.addSeparator()
+        editors = load_external_editors(self.db)
+        default_ed = get_default_external_editor(self.db)
+        if default_ed is not None:
+            act_def = QAction(f"🎨 在「{default_ed.name}」中编辑 (Ctrl+E)", self)
+            act_def.triggered.connect(lambda: self.open_in_external_editor(primaries, editor=default_ed))
+            menu.addAction(act_def)
+        else:
+            act_cfg = QAction("🎨 配置外部后期软件 (PS / DxO / LR)...", self)
+            act_cfg.triggered.connect(self.open_settings_dialog)
+            menu.addAction(act_cfg)
+
+        if len(editors) > 1:
+            sub = menu.addMenu("发送到其他后期软件")
+            for ed in editors:
+                act_ed = QAction(ed.name, self)
+                act_ed.triggered.connect(lambda _c=False, e=ed: self.open_in_external_editor(primaries, editor=e))
+                sub.addAction(act_ed)
+
+        # If photo is an edited version OR has a linked edited version, offer 1-click Original vs Edited compare!
+        if len(primaries) == 1 and primaries[0].photo_id is not None:
+            pid = primaries[0].photo_id
+            twin_pair: tuple[int, int] | None = None
+            if pid in self._edited_to_source_ids:
+                twin_pair = (self._edited_to_source_ids[pid], pid)
+            elif pid in self._source_to_edited_ids and self._source_to_edited_ids[pid]:
+                twin_pair = (pid, self._source_to_edited_ids[pid][0])
+            if twin_pair is not None:
+                act_twin = QAction("⚖️ 对比原片与精修版...", self)
+                act_twin.triggered.connect(lambda _c=False, tp=twin_pair: self.compare_source_and_edited(tp[0], tp[1]))
+                menu.addAction(act_twin)
+
+        act_sync = QAction("🔄 扫描并继承外部精修成片", self)
+        act_sync.triggered.connect(lambda: self.sync_edited_derivatives_now(sources=primaries, silent_if_none=False))
+        menu.addAction(act_sync)
+
+    def open_in_external_editor(
+        self,
+        photos: list[PhotoRecord] | None = None,
+        *,
+        editor: ExternalEditorConfig | None = None,
+    ) -> bool:
+        """Send *photos* to configured external editor and arm automatic edited-version return sync."""
+        targets = list(photos) if photos else self._get_selected_primaries(
+            from_filmstrip=(self.center_stack.currentIndex() == 1)
+        )
+        if not targets:
+            QMessageBox.information(self, "未选中照片", "请先选中至少 1 张照片后再发送至外部后期软件。")
+            return False
+
+        ed = editor or get_default_external_editor(self.db)
+        if ed is None:
+            ans = QMessageBox.question(
+                self,
+                "尚未配置外部后期软件",
+                "未自动探测到 Photoshop / Lightroom / DxO / Capture One / Topaz 等后期软件。\n\n"
+                "是否立即打开「偏好设置」手动添加您的后期软件？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self.open_settings_dialog()
+            return False
+
+        # Snapshot pre-existing files in target parent dirs so we cleanly detect newly exported edited outputs
+        preexisting: set[str] = set()
+        seen_dirs: set[str] = set()
+        for p in targets:
+            parent_dir = Path(p.file_path).parent
+            dk = os.path.normcase(os.path.abspath(str(parent_dir)))
+            if dk in seen_dirs or not parent_dir.is_dir():
+                continue
+            seen_dirs.add(dk)
+            try:
+                for entry in os.scandir(parent_dir):
+                    if entry.is_file():
+                        preexisting.add(os.path.normcase(os.path.abspath(entry.path)))
+            except OSError:
+                pass
+
+        ok, msg = launch_external_editor(ed, [p.file_path for p in targets])
+        if not ok:
+            QMessageBox.warning(self, "启动外部软件失败", msg)
+            return False
+
+        self._pending_external_edit_sources = list(targets)
+        self._pending_external_edit_preexisting = preexisting
+        self._pending_external_editor_name = ed.name
+        self._notify_toast(f"🎨 {msg}（导出精修成片后切回窗口将自动继承鸟种与地点）", duration_ms=3600)
+        return True
+
+    def sync_edited_derivatives_now(
+        self,
+        *,
+        sources: list[PhotoRecord] | None = None,
+        silent_if_none: bool = False,
+    ) -> int:
+        """Scan watched or active photos for newly exported edited derivatives and inherit metadata."""
+        use_pending = sources is None and bool(self._pending_external_edit_sources)
+        target_sources = (
+            list(sources)
+            if sources is not None
+            else (list(self._pending_external_edit_sources) if use_pending else list(self._current_photos))
+        )
+        if not target_sources:
+            if not silent_if_none:
+                self._notify_toast("当前视图中没有可扫描的照片")
+            return 0
+
+        matches = sync_edited_derivatives(
+            self.catalog,
+            target_sources,
+            editor_name=self._pending_external_editor_name if use_pending else "",
+            known_preexisting_paths=self._pending_external_edit_preexisting if use_pending else None,
+        )
+        if not matches:
+            if not silent_if_none:
+                self._notify_toast("未发现新的未关联精修成片")
+            return 0
+
+        self._refresh_edited_version_maps()
+        if use_pending:
+            for m in matches:
+                self._pending_external_edit_preexisting.add(os.path.normcase(os.path.abspath(m.edited_path)))
+        self._card_icon_cache.clear()
+        self._placeholder_cache.clear()
+        self.refresh_all()
+
+        first = matches[0]
+        sp_txt = "、".join(first.inherited_species[:2]) if first.inherited_species else "原片元数据"
+        if len(matches) == 1:
+            self._notify_toast(
+                f"✨ 已回流精修成片「{first.edited_name}」，自动继承「{sp_txt}」及地点/标签/相册！",
+                duration_ms=4200,
+            )
+        else:
+            self._notify_toast(
+                f"✨ 已自动回流 {len(matches)} 张精修成片，完整继承原片鸟种、地点、标签与相册！",
+                duration_ms=4200,
+            )
+        return len(matches)
+
+    def compare_source_and_edited(self, source_photo_id: int, edited_photo_id: int) -> None:
+        """Open Dual Compare Studio side-by-side on (Original Source, Edited Derivative)."""
+        src = self.db.get_photo(source_photo_id, include_detections=False)
+        ed = self.db.get_photo(edited_photo_id, include_detections=False)
+        if src is None or ed is None:
+            self._notify_toast("原片或精修成片记录已不存在")
+            return
+        stacks = [PhotoStack(primary=src, members=[src]), PhotoStack(primary=ed, members=[ed])]
+        dlg = ComparePhotosDialog(self, stacks, initial_left_idx=0, initial_right_idx=1)
+        dlg.exec()
+
+    # ---------------- Feature #6: Bird-Safe Stealth Share & Live Social Preview Studio ----------------
+
+    def open_stealth_share_dialog(self, photos: list[PhotoRecord] | None = None) -> StealthShareDialog | None:
+        """Open Bird-Safe Stealth Share Studio (GPS strip + manual crop + Xiaohongshu/WeChat live preview)."""
+        targets = list(photos) if photos else self._get_selected_primaries(
+            from_filmstrip=(self.center_stack.currentIndex() == 1)
+        )
+        if not targets:
+            if self._current_photos:
+                targets = [self._current_photos[0]]
+            else:
+                QMessageBox.information(self, "暂无照片", "请先选择至少 1 张照片后再打开社媒分享导出。")
+                return None
+
+        # Pass any already-computed session bird bboxes (from Focus Detection or Auto Species ID) for 1-click ✨框鸟!
+        boxes: dict[str, tuple[tuple[float, float, float, float], float]] = {}
+        for k, fres in self._focus_results.items():
+            if fres.primary_bird is not None:
+                boxes[k] = (fres.primary_bird.bbox_norm, fres.primary_bird.detect_conf)
+        for k, ares in self._session_ai_results.items():
+            if ares.bird_bbox_norm is not None and k not in boxes:
+                boxes[k] = (ares.bird_bbox_norm, ares.detect_conf)
+
+        dlg = StealthShareDialog(self, targets[:9], existing_bird_boxes=boxes)
+        dlg.exec()
+        return dlg

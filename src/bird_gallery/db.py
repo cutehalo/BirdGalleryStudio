@@ -287,6 +287,15 @@ CREATE TABLE IF NOT EXISTS repository_batch_items (
 
 CREATE INDEX IF NOT EXISTS idx_repo_batch_items_bid ON repository_batch_items(batch_id);
 
+CREATE TABLE IF NOT EXISTS edited_versions (
+    edited_photo_id  INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    source_photo_id  INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    editor_name      TEXT NOT NULL DEFAULT '',
+    linked_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_edited_versions_source ON edited_versions(source_photo_id);
+
 CREATE INDEX IF NOT EXISTS idx_photo_species_photo ON photo_species(photo_id, id);
 CREATE INDEX IF NOT EXISTS idx_photo_species_cn ON photo_species(common_name_cn);
 CREATE INDEX IF NOT EXISTS idx_photo_species_ord ON photo_species(order_cn);
@@ -318,7 +327,7 @@ def _utc_now() -> str:
 class GalleryDatabase:
     """Thread-safe-per-call SQLite wrapper for the bird photo gallery."""
 
-    CURRENT_SCHEMA_VERSION = 13
+    CURRENT_SCHEMA_VERSION = 14
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -933,7 +942,8 @@ class GalleryDatabase:
                     rec.detections = self._load_detections(conn, pid)
         return out
 
-    def query_photos(self, query: FilterQuery, include_detections: bool = False) -> list[PhotoRecord]:
+    def _build_query_sql(self, query: FilterQuery) -> tuple[str, str, list[object]]:
+        """Build (where_sql, order_sql, params) for *query* shared by query_photos & count_photos."""
         clauses: list[str] = []
         params: list[object] = []
 
@@ -1144,9 +1154,38 @@ class GalleryDatabase:
             "id_asc": "id ASC",
         }
         order_sql = sort_map.get(query.sort_by, sort_map["taken_at_desc"])
+        return where_sql, order_sql, params
 
+    def count_photos(self, query: FilterQuery) -> int:
+        """Fast COUNT(*) for *query* sharing exact filter semantics with query_photos()."""
+        where_sql, _order_sql, params = self._build_query_sql(query)
+        with self.connect() as conn:
+            if query.location_key and query.location_key.startswith("GPS ("):
+                rows = conn.execute(
+                    f"SELECT location_name, gps_lat, gps_lon FROM photos {where_sql}",
+                    params,
+                ).fetchall()
+                cnt = 0
+                for r in rows:
+                    loc = str(r["location_name"] or "").strip()
+                    if loc:
+                        disp = loc
+                    elif r["gps_lat"] is not None and r["gps_lon"] is not None:
+                        from bird_gallery.models import format_gps_bucket
+
+                        disp = format_gps_bucket(float(r["gps_lat"]), float(r["gps_lon"]))
+                    else:
+                        disp = ""
+                    if disp == query.location_key:
+                        cnt += 1
+                return cnt
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM photos {where_sql}", params).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def query_photos(self, query: FilterQuery, include_detections: bool = False) -> list[PhotoRecord]:
+        where_sql, order_sql, params = self._build_query_sql(query)
         sql = f"SELECT * FROM photos {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
-        params.extend([query.limit, query.offset])
+        params = [*params, query.limit, query.offset]
 
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
@@ -3271,25 +3310,35 @@ class GalleryDatabase:
     def remove_photos_from_album(self, album_id: int, photo_ids: list[int]) -> int:
         if not photo_ids:
             return 0
-        placeholders = ",".join("?" for _ in photo_ids)
+        total = 0
         with self.connect() as conn:
-            cur = conn.execute(
-                f"DELETE FROM album_photos WHERE album_id = ? AND photo_id IN ({placeholders})",
-                [album_id, *photo_ids],
-            )
-            return cur.rowcount
+            for start in range(0, len(photo_ids), 800):
+                chunk = photo_ids[start : start + 800]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"DELETE FROM album_photos WHERE album_id = ? AND photo_id IN ({placeholders})",
+                    [album_id, *chunk],
+                )
+                total += int(cur.rowcount or 0)
+        return total
 
     def get_album_membership_counts(self, photo_ids: list[int]) -> dict[int, int]:
         """For a selection of photos, return {album_id: count_of_selected_photos_in_album}."""
         if not photo_ids:
             return {}
-        placeholders = ",".join("?" for _ in photo_ids)
+        counts: dict[int, int] = {}
         with self.connect() as conn:
-            rows = conn.execute(
-                f"SELECT album_id, COUNT(*) AS cnt FROM album_photos WHERE photo_id IN ({placeholders}) GROUP BY album_id",
-                photo_ids,
-            ).fetchall()
-            return {int(r["album_id"]): int(r["cnt"]) for r in rows}
+            for start in range(0, len(photo_ids), 800):
+                chunk = photo_ids[start : start + 800]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT album_id, COUNT(*) AS cnt FROM album_photos WHERE photo_id IN ({placeholders}) GROUP BY album_id",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    aid = int(r["album_id"])
+                    counts[aid] = counts.get(aid, 0) + int(r["cnt"])
+        return counts
 
     # ---------------- Custom Field Guide Species Covers ----------------
 
@@ -3801,33 +3850,42 @@ class GalleryDatabase:
         if not photo_ids:
             return 0
         now = _utc_now()
-        placeholders = ",".join("?" for _ in photo_ids)
+        total = 0
         with self.connect() as conn:
-            cur = conn.execute(
-                f"UPDATE photos SET manual_stack_id = ?, updated_at = ? WHERE id IN ({placeholders})",
-                [stack_id, now, *photo_ids],
-            )
-            return int(cur.rowcount or 0)
+            for start in range(0, len(photo_ids), 800):
+                chunk = photo_ids[start : start + 800]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"UPDATE photos SET manual_stack_id = ?, updated_at = ? WHERE id IN ({placeholders})",
+                    [stack_id, now, *chunk],
+                )
+                total += int(cur.rowcount or 0)
+        return total
 
     def set_stack_cover(self, cover_photo_ids: list[int], all_member_photo_ids: list[int]) -> int:
         """Mark *cover_photo_ids* (e.g. primary JPG + paired RAW) as stack cover and clear others in stack."""
         if not all_member_photo_ids:
             return 0
         now = _utc_now()
+        updated = 0
         with self.connect() as conn:
-            p_all = ",".join("?" for _ in all_member_photo_ids)
-            conn.execute(
-                f"UPDATE photos SET is_stack_cover = 0, updated_at = ? WHERE id IN ({p_all})",
-                [now, *all_member_photo_ids],
-            )
-            if cover_photo_ids:
-                p_cov = ",".join("?" for _ in cover_photo_ids)
-                cur = conn.execute(
-                    f"UPDATE photos SET is_stack_cover = 1, updated_at = ? WHERE id IN ({p_cov})",
-                    [now, *cover_photo_ids],
+            for start in range(0, len(all_member_photo_ids), 800):
+                chunk = all_member_photo_ids[start : start + 800]
+                p_all = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"UPDATE photos SET is_stack_cover = 0, updated_at = ? WHERE id IN ({p_all})",
+                    [now, *chunk],
                 )
-                return int(cur.rowcount or 0)
-            return 0
+            if cover_photo_ids:
+                for start in range(0, len(cover_photo_ids), 800):
+                    chunk = cover_photo_ids[start : start + 800]
+                    p_cov = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"UPDATE photos SET is_stack_cover = 1, updated_at = ? WHERE id IN ({p_cov})",
+                        [now, *chunk],
+                    )
+                    updated += int(cur.rowcount or 0)
+        return updated
 
     def _load_detections(self, conn: sqlite3.Connection, photo_id: int) -> list[BirdDetection]:
         det_rows = conn.execute(
@@ -3941,3 +3999,198 @@ class GalleryDatabase:
             scanned_at=row["scanned_at"],
             updated_at=row["updated_at"],
         )
+
+    # ---------------- External Editor Edited-Version Linkage & Metadata Inheritance ----------------
+
+    def link_edited_version(self, edited_photo_id: int, source_photo_id: int, *, editor_name: str = "") -> None:
+        """Record that *edited_photo_id* is a post-processed derivative of *source_photo_id*."""
+        if edited_photo_id == source_photo_id:
+            return
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO edited_versions (edited_photo_id, source_photo_id, editor_name, linked_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(edited_photo_id) DO UPDATE SET
+                    source_photo_id = excluded.source_photo_id,
+                    editor_name = excluded.editor_name,
+                    linked_at = excluded.linked_at
+                """,
+                (int(edited_photo_id), int(source_photo_id), (editor_name or "").strip(), _utc_now()),
+            )
+
+    def get_edited_version_maps(self) -> tuple[dict[int, int], dict[int, list[int]]]:
+        """Return `(edited_id -> source_id, source_id -> [edited_ids...])` across the library."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT edited_photo_id, source_photo_id FROM edited_versions ORDER BY linked_at DESC"
+            ).fetchall()
+        edited_to_source: dict[int, int] = {}
+        source_to_edited: dict[int, list[int]] = {}
+        for r in rows:
+            eid = int(r["edited_photo_id"])
+            sid = int(r["source_photo_id"])
+            edited_to_source[eid] = sid
+            source_to_edited.setdefault(sid, []).append(eid)
+        return edited_to_source, source_to_edited
+
+    def inherit_photo_metadata(self, source_photo_id: int, target_photo_id: int) -> dict[str, object]:
+        """Atomically inherit species, date, location, tags, albums & review state from *source_photo_id*."""
+        now = _utc_now()
+        with self.connect() as conn:
+            src = conn.execute("SELECT * FROM photos WHERE id = ?", (int(source_photo_id),)).fetchone()
+            dst = conn.execute("SELECT * FROM photos WHERE id = ?", (int(target_photo_id),)).fetchone()
+            if src is None or dst is None:
+                return {"species": [], "location": "", "tags_count": 0, "albums_count": 0}
+
+            # Fill missing date/location/EXIF/rating/pick/species summary fields without erasing stronger target values
+            taken_date = dst["taken_date"] or src["taken_date"]
+            manual_date = dst["manual_date"] or src["manual_date"]
+            taken_at = dst["taken_at"] or src["taken_at"]
+            loc_name = dst["location_name"] or src["location_name"] or ""
+            loc_prov = dst["location_province"] or src["location_province"] or ""
+            loc_city = dst["location_city"] or src["location_city"] or ""
+            ebird_id = dst["ebird_loc_id"] or src["ebird_loc_id"]
+            checklist_id = dst["checklist_id"] if dst["checklist_id"] is not None else src["checklist_id"]
+            gps_lat = dst["gps_lat"] if dst["gps_lat"] is not None else src["gps_lat"]
+            gps_lon = dst["gps_lon"] if dst["gps_lon"] is not None else src["gps_lon"]
+            rating = int(dst["rating"] or 0) if int(dst["rating"] or 0) > 0 else int(src["rating"] or 0)
+            pick_flag = int(dst["pick_flag"] or 0) if int(dst["pick_flag"] or 0) != 0 else int(src["pick_flag"] or 0)
+            notes = dst["notes"] or src["notes"] or ""
+
+            # Copy all co-occurring species rows
+            sp_rows = conn.execute(
+                """
+                SELECT common_name_cn, scientific_name, common_name_en, order_cn, family_cn
+                FROM photo_species WHERE photo_id = ? ORDER BY id ASC
+                """,
+                (int(source_photo_id),),
+            ).fetchall()
+            species_names: list[str] = []
+            for sr in sp_rows:
+                cn = str(sr["common_name_cn"] or "").strip()
+                if not cn:
+                    continue
+                species_names.append(cn)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO photo_species
+                    (photo_id, common_name_cn, scientific_name, common_name_en, order_cn, family_cn, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(target_photo_id),
+                        cn,
+                        str(sr["scientific_name"] or ""),
+                        str(sr["common_name_en"] or ""),
+                        str(sr["order_cn"] or ""),
+                        str(sr["family_cn"] or ""),
+                        now,
+                    ),
+                )
+
+            primary_cn = src["manual_common_name_cn"] or src["primary_common_name_cn"] or (species_names[0] if species_names else "")
+            primary_sci = src["manual_scientific_name"] or src["primary_scientific_name"] or ""
+            primary_en = src["primary_common_name_en"] or ""
+            primary_ord = src["primary_order_cn"] or ""
+            primary_fam = src["primary_family_cn"] or ""
+            if primary_cn and not species_names:
+                species_names.append(str(primary_cn))
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO photo_species
+                    (photo_id, common_name_cn, scientific_name, common_name_en, order_cn, family_cn, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (int(target_photo_id), str(primary_cn), str(primary_sci), str(primary_en), str(primary_ord), str(primary_fam), now),
+                )
+
+            conn.execute(
+                """
+                UPDATE photos SET
+                    taken_at = ?,
+                    taken_date = ?,
+                    manual_date = ?,
+                    location_name = ?,
+                    location_province = ?,
+                    location_city = ?,
+                    ebird_loc_id = ?,
+                    checklist_id = ?,
+                    gps_lat = ?,
+                    gps_lon = ?,
+                    rating = ?,
+                    pick_flag = ?,
+                    notes = ?,
+                    has_bird = CASE WHEN ? != '' THEN 1 ELSE has_bird END,
+                    primary_common_name_cn = CASE WHEN ? != '' THEN ? ELSE primary_common_name_cn END,
+                    primary_scientific_name = CASE WHEN ? != '' THEN ? ELSE primary_scientific_name END,
+                    primary_common_name_en = CASE WHEN ? != '' THEN ? ELSE primary_common_name_en END,
+                    primary_order_cn = CASE WHEN ? != '' THEN ? ELSE primary_order_cn END,
+                    primary_family_cn = CASE WHEN ? != '' THEN ? ELSE primary_family_cn END,
+                    manual_common_name_cn = CASE WHEN ? != '' THEN ? ELSE manual_common_name_cn END,
+                    manual_scientific_name = CASE WHEN ? != '' THEN ? ELSE manual_scientific_name END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    taken_at,
+                    taken_date,
+                    manual_date,
+                    loc_name,
+                    loc_prov,
+                    loc_city,
+                    ebird_id,
+                    checklist_id,
+                    gps_lat,
+                    gps_lon,
+                    rating,
+                    pick_flag,
+                    notes,
+                    primary_cn,
+                    primary_cn,
+                    primary_cn,
+                    primary_sci,
+                    primary_sci,
+                    primary_en,
+                    primary_en,
+                    primary_ord,
+                    primary_ord,
+                    primary_fam,
+                    primary_fam,
+                    primary_cn,
+                    primary_cn,
+                    primary_sci,
+                    primary_sci,
+                    now,
+                    int(target_photo_id),
+                ),
+            )
+
+            # Copy all feature tags
+            tag_rows = conn.execute(
+                "SELECT tag_id FROM photo_tags WHERE photo_id = ?",
+                (int(source_photo_id),),
+            ).fetchall()
+            for tr in tag_rows:
+                conn.execute(
+                    "INSERT OR IGNORE INTO photo_tags (photo_id, tag_id, added_at) VALUES (?, ?, ?)",
+                    (int(target_photo_id), int(tr["tag_id"]), now),
+                )
+
+            # Copy all custom virtual albums
+            alb_rows = conn.execute(
+                "SELECT album_id FROM album_photos WHERE photo_id = ?",
+                (int(source_photo_id),),
+            ).fetchall()
+            for ar in alb_rows:
+                conn.execute(
+                    "INSERT OR IGNORE INTO album_photos (album_id, photo_id, added_at) VALUES (?, ?, ?)",
+                    (int(ar["album_id"]), int(target_photo_id), now),
+                )
+
+            return {
+                "species": species_names,
+                "location": loc_name,
+                "tags_count": len(tag_rows),
+                "albums_count": len(alb_rows),
+            }

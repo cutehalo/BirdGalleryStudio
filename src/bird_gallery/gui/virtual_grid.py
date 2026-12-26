@@ -61,6 +61,25 @@ class PhotoGalleryModel(QAbstractListModel):
         self._photos = photos
         self.endResetModel()
 
+    def begin_external_append(self, start_row: int, count: int) -> None:
+        """Notify Qt BEFORE mutating the shared backing list with *count* appended items."""
+        if count <= 0:
+            return
+        self.beginInsertRows(QModelIndex(), start_row, start_row + count - 1)
+
+    def end_external_append(self) -> None:
+        """Complete an incremental append notified by begin_external_append()."""
+        self.endInsertRows()
+
+    def append_photos(self, more_photos: list[PhotoRecord]) -> None:
+        """Incrementally append rows without resetting scroll position or selection."""
+        if not more_photos:
+            return
+        start = len(self._photos)
+        self.beginInsertRows(QModelIndex(), start, start + len(more_photos) - 1)
+        self._photos.extend(more_photos)
+        self.endInsertRows()
+
     def clear(self) -> None:
         if not self._photos:
             return
@@ -385,6 +404,13 @@ class VirtualPhotoListView(QListView):
         if sel is None:
             return []
         return [_VirtualItemProxy(self, idx.row()) for idx in sel.selectedIndexes()]
+
+    def selected_rows(self) -> list[int]:
+        """Fast O(K) integer row list avoiding N _VirtualItemProxy allocations on large selections."""
+        sel = self.selectionModel()
+        if sel is None:
+            return []
+        return [idx.row() for idx in sel.selectedIndexes()]
 
     def currentRow(self) -> int:
         idx = self.currentIndex()

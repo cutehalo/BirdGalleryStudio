@@ -3260,6 +3260,7 @@ def render_photo_card_from_qimage(
     placeholder_text: str = "加载中…",
     focus_verdict: str = "",
     focus_badge: str = "",
+    is_edited: bool = False,
 ) -> QPixmap:
     """Render a rounded gallery card supporting both borderless Cover-fill and Full-frame modes."""
     tok = get_active_theme()
@@ -3514,6 +3515,19 @@ def render_photo_card_from_qimage(
             fg=f_fg,
             border=f_bd,
             dot_color=f_dot,
+        )
+        top_left_y += pill_h + 3
+
+    if is_edited:
+        _draw_frosted_pill(
+            painter,
+            7,
+            top_left_y,
+            "精修",
+            bg=QColor(16, 44, 52, 224),
+            fg=QColor("#7DD3FC"),
+            border=QColor(56, 189, 248, 165),
+            dot_color=QColor("#38BDF8"),
         )
 
     # Top-right: Burst stack count/index, Star rating & RAW/JPG+RAW badge
