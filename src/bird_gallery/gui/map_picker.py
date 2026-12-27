@@ -208,7 +208,9 @@ class TileCacheManager:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            from bird_gallery.net_ssl import urlopen_resilient
+
+            with urlopen_resilient(req, timeout=8) as resp:
                 return resp.read()
         except Exception:
             return None

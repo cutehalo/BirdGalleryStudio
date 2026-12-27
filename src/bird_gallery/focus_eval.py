@@ -112,8 +112,10 @@ def ensure_focus_model_downloaded(
     last_err: Exception | None = None
     for url in urls:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "BirdGalleryStudio/1.3"})
-            with urllib.request.urlopen(req, timeout=60) as resp, part.open("wb") as fh:
+            req = urllib.request.Request(url, headers={"User-Agent": "BirdGalleryStudio/1.4"})
+            from bird_gallery.net_ssl import urlopen_resilient
+
+            with urlopen_resilient(req, timeout=60) as resp, part.open("wb") as fh:
                 total_hdr = resp.headers.get("Content-Length")
                 total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
                 done = 0

@@ -238,9 +238,11 @@ def _download_file_atomic(
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "BirdGalleryStudio/1.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": "BirdGalleryStudio/1.4"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        from bird_gallery.net_ssl import urlopen_resilient
+
+        with urlopen_resilient(req, timeout=30) as resp:
             total_hdr = resp.headers.get("Content-Length")
             total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
             downloaded = 0

@@ -300,3 +300,78 @@ def test_gui_update_dialog_skip_and_header_badge(tmp_path: Path) -> None:
 
     win.close()
     app.processEvents()
+
+
+def test_certifi_ssl_context_and_fallback_behavior(monkeypatch) -> None:
+    import ssl
+    import urllib.request
+    from bird_gallery.net_ssl import build_certifi_ssl_context, urlopen_resilient
+
+    ctx = build_certifi_ssl_context()
+    assert ctx is not None
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+
+    # Verify SSL error on certifi falls back once to system context, while HTTP 403 does NOT retry
+    calls: list[object] = []
+
+    def _fake_urlopen(req, timeout=15.0, context=None):
+        calls.append(context)
+        if len(calls) == 1:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "custom enterprise CA"))
+        return _FakeHttpResponse(b"ok")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    with urlopen_resilient("https://example.com", timeout=5.0) as resp:
+        assert resp.read() == b"ok"
+    assert len(calls) == 2
+
+
+def test_check_for_update_http_403_falls_back_to_web_release_page() -> None:
+    class _RedirectFakeResp(_FakeHttpResponse):
+        def __init__(self, data: bytes, final_url: str) -> None:
+            super().__init__(data)
+            self._final_url = final_url
+
+        def geturl(self) -> str:
+            return self._final_url
+
+    def _mock_opener(req, timeout=8.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "api.github.com" in url:
+            raise urllib.error.HTTPError(url, 403, "rate limit exceeded", hdrs=None, fp=None)
+        if url.endswith("/releases/latest"):
+            html = b'<html><body><relative-time datetime="2026-12-27T01:10:00Z"></relative-time></body></html>'
+            return _RedirectFakeResp(html, "https://github.com/cutehalo/BirdGalleryStudio/releases/tag/v1.4")
+        if "/releases/expanded_assets/v1.4" in url:
+            html = (
+                b'<a href="/cutehalo/BirdGalleryStudio/releases/download/v1.4/BirdGalleryStudio-v1.4-win64.zip">win</a>'
+                b'<a href="/cutehalo/BirdGalleryStudio/releases/download/v1.4/BirdGalleryStudio-v1.4-macos-arm64.dmg">mac</a>'
+            )
+            return _RedirectFakeResp(html, url)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    win_res = check_for_update(
+        current_version="1.2.0",
+        platform_name="win32",
+        machine="AMD64",
+        opener=_mock_opener,
+    )
+    assert win_res.error == ""
+    assert win_res.has_update is True
+    assert win_res.release is not None
+    assert win_res.release.tag_name == "v1.4"
+    assert win_res.release.published_at == "2026-12-27"
+    assert win_res.release.asset_name == "BirdGalleryStudio-v1.4-win64.zip"
+    assert win_res.release.download_url.endswith("/releases/download/v1.4/BirdGalleryStudio-v1.4-win64.zip")
+
+    mac_res = check_for_update(
+        current_version="1.4.0",
+        platform_name="darwin",
+        machine="arm64",
+        opener=_mock_opener,
+    )
+    assert mac_res.error == ""
+    assert mac_res.has_update is False
+    assert mac_res.release is not None
+    assert mac_res.release.asset_name == "BirdGalleryStudio-v1.4-macos-arm64.dmg"

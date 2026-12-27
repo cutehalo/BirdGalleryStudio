@@ -145,7 +145,9 @@ class EBirdLocationService:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            from bird_gallery.net_ssl import urlopen_resilient
+
+            with urlopen_resilient(req, timeout=25) as resp:
                 status = getattr(resp, "status", 200)
                 raw_bytes = resp.read()
                 if status == 204 or not raw_bytes or not raw_bytes.strip():

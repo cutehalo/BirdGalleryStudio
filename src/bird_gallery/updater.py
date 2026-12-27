@@ -11,17 +11,22 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from bird_gallery.net_ssl import urlopen_resilient
+
 APP_VERSION = "1.4.0"
 GITHUB_OWNER = "cutehalo"
 GITHUB_REPO = "BirdGalleryStudio"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
+GITHUB_LATEST_RELEASE_WEB_URL = f"{GITHUB_RELEASES_URL}/latest"
+GITHUB_EXPANDED_ASSETS_TPL = f"{GITHUB_RELEASES_URL}/expanded_assets/{{tag}}"
 UPDATE_SKIPPED_TAG_KEY = "update_skipped_tag"
 AUTO_CHECK_UPDATES_KEY = "auto_check_updates"
 
@@ -224,6 +229,92 @@ def parse_release_payload(
     )
 
 
+def _check_for_update_via_web_fallback(
+    *,
+    current_version: str,
+    timeout: float,
+    platform_name: str | None = None,
+    machine: str | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> UpdateCheckResult | None:
+    """Rate-limit-free fallback via github.com `/releases/latest` redirect + `/expanded_assets/<tag>`.
+
+    Used automatically whenever `api.github.com` returns HTTP 403/429 (common on shared proxy/VPN IPs).
+    """
+    headers = {
+        "User-Agent": f"BirdGalleryStudio/{current_version}",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    try:
+        req = urllib.request.Request(GITHUB_LATEST_RELEASE_WEB_URL, headers=headers)
+        with urlopen_resilient(req, timeout=timeout, opener=opener) as resp:
+            final_url = str(getattr(resp, "geturl", lambda: "")() or "")
+            page_html = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+    m_tag = re.search(r"/releases/tag/([^/?#\"'<>]+)", final_url)
+    if not m_tag:
+        m_tag = re.search(r"/releases/tag/([^/?#\"'<>]+)", page_html)
+    if not m_tag:
+        return None
+    tag_name = urllib.parse.unquote(m_tag.group(1)).strip()
+    if not tag_name:
+        return None
+
+    version = normalize_version_text(tag_name)
+    html_url = f"{GITHUB_RELEASES_URL}/tag/{urllib.parse.quote(tag_name, safe='.-_+')}"
+    published_at = ""
+    m_date = re.search(r'<relative-time[^>]+datetime="(\d{4}-\d{2}-\d{2})', page_html)
+    if m_date:
+        published_at = m_date.group(1)
+
+    # Fetch unthrottled asset listing HTML fragment for this release tag
+    assets: list[dict[str, Any]] = []
+    try:
+        assets_url = GITHUB_EXPANDED_ASSETS_TPL.format(tag=urllib.parse.quote(tag_name, safe=".-_+"))
+        a_req = urllib.request.Request(assets_url, headers=headers)
+        with urlopen_resilient(a_req, timeout=timeout, opener=opener) as a_resp:
+            assets_html = a_resp.read().decode("utf-8", errors="replace")
+        seen_urls: set[str] = set()
+        dl_prefix = f"/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/"
+        for rel_href in re.findall(r'href="([^"]+)"', assets_html):
+            if not rel_href.startswith(dl_prefix):
+                continue
+            full_url = f"https://github.com{rel_href}"
+            if full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+            fname = urllib.parse.unquote(rel_href.rsplit("/", 1)[-1]).strip()
+            if fname:
+                assets.append({"name": fname, "browser_download_url": full_url, "size": 0})
+    except Exception:
+        pass
+
+    asset_name, download_url, asset_size = select_platform_asset(
+        assets,
+        platform_name=platform_name,
+        machine=machine,
+    )
+    release = ReleaseInfo(
+        tag_name=tag_name,
+        version=version,
+        title=f"鸟羽集 · Bird Gallery Studio {tag_name}",
+        body=f"检测到新版本 {tag_name}（已通过 GitHub 网页加速通道获取；点击下方按钮可直接下载更新，或前往发布页查看完整更新说明）。",
+        html_url=html_url,
+        published_at=published_at,
+        asset_name=asset_name,
+        download_url=download_url,
+        asset_size=asset_size,
+        is_prerelease=False,
+    )
+    return UpdateCheckResult(
+        current_version=current_version,
+        has_update=is_newer_version(release.tag_name, current_version),
+        release=release,
+    )
+
+
 def check_for_update(
     *,
     current_version: str = APP_VERSION,
@@ -241,12 +332,20 @@ def check_for_update(
             "User-Agent": f"BirdGalleryStudio/{current_version}",
         },
     )
-    open_fn = opener or urllib.request.urlopen
     try:
-        with open_fn(req, timeout=timeout) as resp:
+        with urlopen_resilient(req, timeout=timeout, opener=opener) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        if exc.code == 403:
+        if exc.code in (403, 429):
+            fallback = _check_for_update_via_web_fallback(
+                current_version=current_version,
+                timeout=timeout,
+                platform_name=platform_name,
+                machine=machine,
+                opener=opener,
+            )
+            if fallback is not None:
+                return fallback
             return UpdateCheckResult(
                 current_version=current_version,
                 has_update=False,
@@ -326,10 +425,9 @@ def download_release_asset(
         download_url,
         headers={"User-Agent": f"BirdGalleryStudio/{APP_VERSION}"},
     )
-    open_fn = opener or urllib.request.urlopen
     downloaded = 0
     try:
-        with open_fn(req, timeout=timeout) as resp:
+        with urlopen_resilient(req, timeout=timeout, opener=opener) as resp:
             content_len = 0
             headers = getattr(resp, "headers", None)
             if headers is not None:
