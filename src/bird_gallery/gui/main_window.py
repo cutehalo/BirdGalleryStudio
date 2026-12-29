@@ -96,6 +96,7 @@ from bird_gallery.gui.footprint_report_dialog import FootprintReportDialog
 from bird_gallery.gui.hero_transition import HeroTransitionOverlay, compute_aspect_fit_rect
 from bird_gallery.gui.icons import clear_icon_cache, get_svg_icon
 from bird_gallery.gui.inspector_panel import InspectorPanel
+from bird_gallery.gui.metadata_clipboard_dialog import CopyMetadataDialog
 from bird_gallery.gui.stealth_share_dialog import StealthShareDialog
 from bird_gallery.gui import liquid_glass as _liquid_glass
 from bird_gallery.gui.liquid_glass import LiquidGlassBackdropFrame
@@ -148,6 +149,11 @@ from bird_gallery.focus_point import (
     SHOW_FOCUS_POINT_SETTING_KEY,
     normalize_focus_point_size,
     normalize_focus_point_style,
+)
+from bird_gallery.metadata_clipboard import (
+    PhotoMetadataPayload,
+    apply_photo_metadata_payload,
+    extract_photo_metadata_payload,
 )
 from bird_gallery.models import FilterQuery, PhotoRecord, ScanSummary
 from bird_gallery.repository import PhotoRepositoryService, is_path_inside_dir
@@ -416,6 +422,10 @@ class MainWindow(QMainWindow):
         self._pending_external_edit_sources: list[PhotoRecord] = []
         self._pending_external_edit_preexisting: set[str] = set()
         self._pending_external_editor_name: str = ""
+        self._metadata_clipboard: PhotoMetadataPayload | None = None
+        self._metadata_copy_preferred_fields: set[str] | None = None
+        self._metadata_copy_replace_tags: bool = False
+        self._metadata_copy_replace_albums: bool = False
         self._refresh_edited_version_maps()
         self._raw_disk_total_count: int = 0
         self._thumb_size = 176
@@ -1369,6 +1379,12 @@ class MainWindow(QMainWindow):
         sc_ext_edit = QShortcut(QKeySequence("Ctrl+E"), self)
         sc_ext_edit.setContext(Qt.ShortcutContext.WindowShortcut)
         sc_ext_edit.activated.connect(self._shortcut_open_external_editor)
+        sc_copy_meta = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
+        sc_copy_meta.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_copy_meta.activated.connect(self._shortcut_copy_metadata)
+        sc_paste_meta = QShortcut(QKeySequence("Ctrl+Shift+V"), self)
+        sc_paste_meta.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_paste_meta.activated.connect(self._shortcut_paste_metadata)
 
     def _refresh_undo_button_ui(self) -> None:
         cnt = self.undo_manager.count
@@ -4001,6 +4017,131 @@ class MainWindow(QMainWindow):
         self._notify_toast(f"✓ 已将文件夹「{resolved.name}」移入回收站")
         return True
 
+    # ---------------- Cross-Photo Metadata Copy / Paste (Ctrl+Shift+C / Ctrl+Shift+V) ----------------
+
+    def _shortcut_copy_metadata(self) -> None:
+        if self._focus_in_text_editor():
+            return
+        mode = self.center_stack.currentIndex()
+        if mode not in (0, 1):
+            return
+        self.copy_photo_metadata(from_filmstrip=(mode == 1), interactive=True)
+
+    def _shortcut_paste_metadata(self) -> None:
+        if self._focus_in_text_editor():
+            return
+        mode = self.center_stack.currentIndex()
+        if mode not in (0, 1):
+            return
+        self.paste_photo_metadata(from_filmstrip=(mode == 1))
+
+    def _append_metadata_clipboard_menu(
+        self,
+        menu: QMenu,
+        selected: list[PhotoRecord],
+        *,
+        from_filmstrip: bool = False,
+    ) -> None:
+        act_copy = QAction("📋 复制照片元数据… (Ctrl+Shift+C)", self)
+        act_copy.triggered.connect(
+            lambda: self.copy_photo_metadata(selected[0], from_filmstrip=from_filmstrip, interactive=True)
+        )
+        menu.addAction(act_copy)
+
+        clip = self._metadata_clipboard
+        if clip is not None and clip.selected_fields:
+            summary = clip.summary_text(self.taxonomy, max_len=36)
+            paste_lbl = (
+                f"📥 粘贴元数据「{summary}」到 {len(selected)} 张 (Ctrl+Shift+V)"
+                if len(selected) > 1
+                else f"📥 粘贴元数据「{summary}」 (Ctrl+Shift+V)"
+            )
+            act_paste = QAction(paste_lbl, self)
+            act_paste.triggered.connect(
+                lambda: self.paste_photo_metadata(selected, from_filmstrip=from_filmstrip)
+            )
+        else:
+            act_paste = QAction("📥 粘贴照片元数据（剪贴板为空） (Ctrl+Shift+V)", self)
+            act_paste.setEnabled(False)
+        menu.addAction(act_paste)
+
+    def copy_photo_metadata(
+        self,
+        photo: PhotoRecord | None = None,
+        *,
+        from_filmstrip: bool = False,
+        interactive: bool = True,
+    ) -> PhotoMetadataPayload | None:
+        """Copy bird species, location/GPS, tags, and albums from a template photo."""
+        source = photo
+        if source is None:
+            picks = self._get_filmstrip_selected_photos() if from_filmstrip else self._get_selected_photos()
+            if not picks:
+                self._notify_toast("请先选中一张样片，再按 Ctrl+Shift+C 复制元数据")
+                return None
+            source = picks[0]
+
+        payload = extract_photo_metadata_payload(self.db, source, taxonomy=self.taxonomy)
+        if interactive:
+            dlg = CopyMetadataDialog(
+                self,
+                payload,
+                taxonomy=self.taxonomy,
+                preferred_fields=self._metadata_copy_preferred_fields,
+                default_replace_tags=self._metadata_copy_replace_tags,
+                default_replace_albums=self._metadata_copy_replace_albums,
+            )
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return None
+            payload = dlg.build_selected_payload()
+            if not payload.selected_fields:
+                return None
+            self._metadata_copy_preferred_fields = set(payload.selected_fields)
+            self._metadata_copy_replace_tags = bool(payload.replace_tags)
+            self._metadata_copy_replace_albums = bool(payload.replace_albums)
+
+        self._metadata_clipboard = payload
+        summary = payload.summary_text(self.taxonomy)
+        self._notify_toast(
+            f"📋 已复制元数据（{summary}）— 选中目标照片按 Ctrl+Shift+V 粘贴",
+            duration_ms=2600,
+        )
+        return payload
+
+    def paste_photo_metadata(
+        self,
+        photos: list[PhotoRecord] | None = None,
+        *,
+        from_filmstrip: bool = False,
+    ) -> int:
+        """Paste the copied metadata payload onto selected photo(s) with full Ctrl+Z undo support."""
+        clip = self._metadata_clipboard
+        if clip is None or not clip.selected_fields:
+            self._notify_toast("剪贴板暂无已复制的照片元数据，请先选中样片按 Ctrl+Shift+C")
+            return 0
+
+        targets = list(photos) if photos is not None else (
+            self._get_filmstrip_selected_photos() if from_filmstrip else self._get_selected_photos()
+        )
+        if not targets:
+            self._notify_toast("请先选中需要粘贴元数据的目标照片")
+            return 0
+
+        ids = self.catalog.ensure_indexed(targets)
+        if not ids:
+            return 0
+
+        summary = clip.summary_text(self.taxonomy)
+        desc = f"粘贴元数据（{summary} · {len(ids)} 张）"
+        with self.undo_manager.record(ids, desc):
+            res = apply_photo_metadata_payload(self.db, ids, clip)
+
+        updated_cnt = int(res.get("updated_count", 0))
+        if updated_cnt > 0:
+            self._refresh_undo_button_ui()
+            self._on_photos_modified(f"✓ 已将「{summary}」粘贴至 {updated_cnt} 张照片（Ctrl+Z 可撤销）")
+        return updated_cnt
+
     def _on_disk_folder_scanned(
         self,
         req_id: int,
@@ -4067,6 +4208,7 @@ class MainWindow(QMainWindow):
         act_loc.triggered.connect(_quick_loc)
         menu.addAction(act_sp)
         menu.addAction(act_loc)
+        self._append_metadata_clipboard_menu(menu, selected, from_filmstrip=False)
 
         if self._is_species_classification_view():
             tag_lbl = (
@@ -4162,6 +4304,8 @@ class MainWindow(QMainWindow):
         primaries = self._get_selected_primaries(from_filmstrip=True)
 
         menu = QMenu(self)
+        self._append_metadata_clipboard_menu(menu, selected, from_filmstrip=True)
+        menu.addSeparator()
         if self._is_species_classification_view():
             tag_lbl = (
                 f"🏷️ 设置鸟类特征标签 ({len(selected)} 张)..."

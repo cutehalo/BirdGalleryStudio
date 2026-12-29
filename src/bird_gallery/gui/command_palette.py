@@ -1052,6 +1052,37 @@ def build_command_palette_entries(win) -> tuple[list[CommandPaletteEntry], Calla
         priority=64,
     )
     _add_action(
+        "act:copy_metadata",
+        "复制当前照片元数据（鸟种 / 观鸟点 / 标签 / 相册）",
+        "勾选样片字段复制到剪贴板，供跨照片批量快速同步",
+        lambda: win.copy_photo_metadata(
+            from_filmstrip=(win.center_stack.currentIndex() == 1),
+            interactive=True,
+        ),
+        shortcut="Ctrl+Shift+C",
+        icon_name="tag",
+        extra_tokens="fzyshj fuzhi copy metadata yuanshuju niaozhong didian biaoqian",
+        priority=62,
+    )
+    clip = getattr(win, "_metadata_clipboard", None)
+    paste_sub = (
+        f"立即套用「{clip.summary_text(win.taxonomy)}」到当前选中照片（支持 Ctrl+Z 撤销）"
+        if (clip is not None and clip.selected_fields)
+        else "先按 Ctrl+Shift+C 复制一张样片的元数据，再粘贴到目标照片"
+    )
+    _add_action(
+        "act:paste_metadata",
+        "粘贴已复制的元数据到选中照片",
+        paste_sub,
+        lambda: win.paste_photo_metadata(
+            from_filmstrip=(win.center_stack.currentIndex() == 1),
+        ),
+        shortcut="Ctrl+Shift+V",
+        icon_name="tag",
+        extra_tokens="ztyshj zhantie paste metadata yuanshuju tongbu",
+        priority=61 if (clip is not None and clip.selected_fields) else 44,
+    )
+    _add_action(
         "act:external_edit",
         "在外部后期软件中编辑选中照片（PS / DxO / LR）",
         "一键发送到默认后期软件，导出精修成片后自动继承鸟种/地点/标签",
