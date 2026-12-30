@@ -188,8 +188,11 @@ def _frame_release_mode(frame: PhotoStack) -> str:
 
 def _frame_camera_key(frame: PhotoStack) -> tuple[str, str]:
     p = frame.primary
-    folder = (p.folder_path or os.path.dirname(p.file_path)).lower()
-    cam = f"{p.exif.camera_make or ''}|{p.exif.camera_model or ''}".strip().lower()
+    raw_folder = p.folder_path or os.path.dirname(p.file_path)
+    folder = os.path.normcase(os.path.normpath(raw_folder)) if raw_folder else ""
+    model = (p.exif.camera_model or "").strip().lower()
+    make = (p.exif.camera_make or "").strip().lower()
+    cam = model or make
     return folder, cam
 
 
@@ -299,14 +302,85 @@ def build_gallery_stacks(
             frame_group[i] = (f"manual:{msid}", "manual")
 
     # Tier 2: Camera-native BurstUUID (e.g. Sony MakerNote 0x203C, Apple BurstUUID)
+    # Only claim frames when >=2 frames share the same BurstUUID; single-frame UUIDs stay free
+    # so they never split surrounding Tier 4 time-gap bursts (e.g. edited N & N+2 skipping N+1).
+    cam_candidates: dict[str, list[int]] = {}
+    cam_meta: dict[str, tuple[str, str, bool]] = {}
     for i, fr in enumerate(frames):
         if frame_group[i] is not None or i in ungrouped_indices:
             continue
         bgid = _frame_burst_group_id(fr)
         if bgid:
-            folder, _cam = _get_cam_key(i)
-            raw_part = "|raw" if (not stack_jpg_raw and fr.primary.is_raw) else ""
-            frame_group[i] = (f"cam:{folder}|{bgid}{raw_part}", "camera")
+            folder, cam = _get_cam_key(i)
+            raw_bucket = bool(fr.primary.is_raw) if not stack_jpg_raw else False
+            raw_part = "|raw" if raw_bucket else ""
+            sid = f"cam:{folder}|{bgid}{raw_part}"
+            cam_candidates.setdefault(sid, []).append(i)
+            if sid not in cam_meta or (not cam_meta[sid][1] and cam):
+                cam_meta[sid] = (folder, cam, raw_bucket)
+
+    active_cam_spans: dict[tuple[str, bool], list[tuple[str, str, int, int]]] = {}
+    for sid, idxs in cam_candidates.items():
+        if len(idxs) < 2:
+            continue
+        for i in idxs:
+            frame_group[i] = (sid, "camera")
+        ts_vals = [t for i in idxs if (t := _get_ts(i)) is not None]
+        if ts_vals:
+            folder, cam, raw_bucket = cam_meta[sid]
+            active_cam_spans.setdefault((folder, raw_bucket), []).append((sid, cam, min(ts_vals), max(ts_vals)))
+
+    # Pre-index timestamps of all frames that carry their own BurstUUID (including 1-frame bursts)
+    # so Tier 2.5 never steals an edited derivative away from a closer same-timestamp original shot.
+    own_bgid_ts_by_bucket: dict[tuple[str, bool], list[tuple[int, str]]] = {}
+    for sid, idxs in cam_candidates.items():
+        folder, _cam, raw_bucket = cam_meta[sid]
+        for i in idxs:
+            t = _get_ts(i)
+            if t is not None:
+                own_bgid_ts_by_bucket.setdefault((folder, raw_bucket), []).append((t, sid))
+
+    # Tier 2.5: Bridge ungrouped middle/adjacent frames that lack BurstUUID (e.g. stripped MakerNote
+    # or un-backfilled frame N+1 sitting chronologically inside/beside a Tier 2 burst of N & N+2).
+    gap_ms = max(150, int(burst_gap_ms))
+    if active_cam_spans:
+        for i, fr in enumerate(frames):
+            if frame_group[i] is not None or i in ungrouped_indices:
+                continue
+            if _frame_burst_group_id(fr) is not None:
+                continue
+            ts = _get_ts(i)
+            if ts is None:
+                continue
+            folder, cam = _get_cam_key(i)
+            raw_bucket = bool(fr.primary.is_raw) if not stack_jpg_raw else False
+            spans = active_cam_spans.get((folder, raw_bucket))
+            if not spans:
+                continue
+            best_sid: str | None = None
+            best_dist = gap_ms + 1
+            for sid, g_cam, min_ts, max_ts in spans:
+                if cam and g_cam and cam != g_cam:
+                    continue
+                if min_ts <= ts <= max_ts:
+                    dist = 0
+                elif ts < min_ts:
+                    dist = min_ts - ts
+                else:
+                    dist = ts - max_ts
+                if dist <= gap_ms and dist < best_dist:
+                    best_dist = dist
+                    best_sid = sid
+            if best_sid is not None:
+                # If not strictly inside the cam burst span, do not steal from a closer frame with its own BurstUUID
+                if best_dist > 0:
+                    closer_other = any(
+                        o_sid != best_sid and abs(ts - o_ts) < best_dist
+                        for o_ts, o_sid in own_bgid_ts_by_bucket.get((folder, raw_bucket), ())
+                    )
+                    if closer_other:
+                        continue
+                frame_group[i] = (best_sid, "camera")
 
     # Tier 3: Camera continuous SequenceNumber (legacy bodies without BurstUUID)
     seq_candidates: dict[tuple[str, str, bool], list[int]] = {}
@@ -348,7 +422,6 @@ def build_gallery_stacks(
                 frame_group[r_i] = (sid, "sequence")
 
     # Tier 4: Millisecond-accurate time-interval clustering fallback for cameras without burst tags
-    gap_ms = max(150, int(burst_gap_ms))
     time_candidates: dict[tuple[str, str, bool], list[int]] = {}
     for i, fr in enumerate(frames):
         if frame_group[i] is not None or i in ungrouped_indices:

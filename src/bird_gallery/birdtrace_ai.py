@@ -602,8 +602,13 @@ class BirdTraceClassifier:
         top_k: int = 5,
         region: str = "china",
         prefer_china: bool | None = None,
+        exposure_boost=None,
     ) -> BirdTraceInferenceResult:
         pil_img = load_oriented_pil_for_ai(photo_path)
+        if exposure_boost is not None and not exposure_boost.is_identity:
+            from bird_gallery.exposure_boost import apply_exposure_boost_pil
+
+            pil_img = apply_exposure_boost_pil(pil_img, exposure_boost)
         return self.predict_pil(
             pil_img,
             crop_box_norm=crop_box_norm,

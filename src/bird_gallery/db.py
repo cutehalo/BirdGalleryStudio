@@ -1143,14 +1143,36 @@ class GalleryDatabase:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
+        eff_ts_sql = (
+            "CASE "
+            "WHEN NULLIF(manual_date, '') IS NOT NULL "
+            "AND substr(COALESCE(NULLIF(taken_at, ''), ''), 1, 10) != manual_date "
+            "THEN manual_date || COALESCE(NULLIF(substr(taken_at, 11), ''), 'T00:00:00') "
+            "ELSE COALESCE("
+            "NULLIF(taken_at, ''), "
+            "CASE "
+            "WHEN NULLIF(taken_date, '') IS NOT NULL THEN taken_date || 'T00:00:00' "
+            "WHEN file_mtime IS NOT NULL AND file_mtime > 0 "
+            "THEN strftime('%Y-%m-%dT%H:%M:%S', file_mtime, 'unixepoch', 'localtime') "
+            "ELSE COALESCE(NULLIF(scanned_at, ''), '') "
+            "END"
+            ") END"
+        )
         sort_map = {
-            "taken_at_desc": "COALESCE(taken_at, taken_date, scanned_at) DESC, file_name ASC",
-            "taken_at_asc": "COALESCE(taken_at, taken_date, scanned_at) ASC, file_name ASC",
+            "taken_at_desc": f"{eff_ts_sql} DESC, COALESCE(taken_at_ms, 0) DESC, file_name DESC, id DESC",
+            "taken_at_asc": f"{eff_ts_sql} ASC, COALESCE(taken_at_ms, 0) ASC, file_name ASC, id ASC",
             "name_asc": "file_name ASC, id ASC",
+            "species_taxonomy": (
+                "CASE WHEN COALESCE(NULLIF(manual_common_name_cn, ''), primary_common_name_cn, '') != '' "
+                "THEN 0 ELSE 1 END ASC, "
+                "primary_order_cn ASC, primary_family_cn ASC, "
+                "COALESCE(NULLIF(manual_common_name_cn, ''), primary_common_name_cn, '') ASC, "
+                f"{eff_ts_sql} DESC, COALESCE(taken_at_ms, 0) DESC, file_name ASC"
+            ),
             "confidence_desc": "primary_confidence DESC, best_sharpness DESC",
             "confidence_asc": "primary_confidence ASC, id ASC",
             "sharpness_desc": "best_sharpness DESC, primary_confidence DESC",
-            "rating_desc": "rating DESC, pick_flag DESC, COALESCE(taken_at, scanned_at) DESC",
+            "rating_desc": f"rating DESC, pick_flag DESC, {eff_ts_sql} DESC, COALESCE(taken_at_ms, 0) DESC",
             "id_asc": "id ASC",
         }
         order_sql = sort_map.get(query.sort_by, sort_map["taken_at_desc"])
@@ -1493,7 +1515,7 @@ class GalleryDatabase:
         return len(clean_ids)
 
     def delete_photos(self, photo_ids: list[int]) -> int:
-        """Permanently remove photo records (and their species/album/detection links) from the catalog DB."""
+        """Permanently remove photo records (and their species/album/tag/detection links) from the catalog DB."""
         unique_ids = list(dict.fromkeys(int(pid) for pid in photo_ids if pid is not None))
         if not unique_ids:
             return 0
@@ -1504,10 +1526,41 @@ class GalleryDatabase:
                 placeholders = ",".join("?" for _ in chunk)
                 conn.execute(f"DELETE FROM photo_species WHERE photo_id IN ({placeholders})", chunk)
                 conn.execute(f"DELETE FROM album_photos WHERE photo_id IN ({placeholders})", chunk)
+                conn.execute(f"DELETE FROM photo_tags WHERE photo_id IN ({placeholders})", chunk)
                 conn.execute(f"DELETE FROM detections WHERE photo_id IN ({placeholders})", chunk)
                 cur = conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", chunk)
                 deleted += max(0, cur.rowcount)
         return deleted
+
+    def list_photo_paths_for_audit(self) -> list[dict[str, object]]:
+        """Lightweight read of all catalog photo paths & summary metadata for missing-file audits."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    id,
+                    file_path,
+                    folder_path,
+                    file_name,
+                    COALESCE(NULLIF(manual_date, ''), taken_date, '') AS eff_date,
+                    COALESCE(NULLIF(manual_common_name_cn, ''), primary_common_name_cn, '') AS eff_species_cn,
+                    thumbnail_path
+                FROM photos
+                ORDER BY folder_path ASC, file_name ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "photo_id": int(r["id"]),
+                "file_path": str(r["file_path"] or ""),
+                "folder_path": str(r["folder_path"] or ""),
+                "file_name": str(r["file_name"] or ""),
+                "taken_date": str(r["eff_date"] or ""),
+                "species_cn": str(r["eff_species_cn"] or ""),
+                "thumbnail_path": str(r["thumbnail_path"]) if r["thumbnail_path"] else None,
+            }
+            for r in rows
+        ]
 
     def delete_photos_under_folder(self, folder_path: str) -> int:
         """Remove all indexed photo records and watched_folders entries inside *folder_path* (recursive)."""

@@ -721,7 +721,8 @@ class BurstMetadataBackfillWorker(QThread):
                     if bgid or ms is not None or seq is not None or rel:
                         stem_cache[stem_key] = (ms, bgid, seq, rel)
                 else:
-                    ms, bgid, seq, rel = None, None, None, None
+                    # Do not permanently mark offline/unplugged-drive files as scanned
+                    continue
 
                 if bgid or seq is not None:
                     found_burst += 1

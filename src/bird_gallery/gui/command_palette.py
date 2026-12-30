@@ -1147,6 +1147,36 @@ def build_command_palette_entries(win) -> tuple[list[CommandPaletteEntry], Calla
         extra_tokens="djd af focus point",
         priority=41,
     )
+    _exp_params, _ = win.loupe_widget.current_exposure_boost()
+    _add_action(
+        "act:loupe_exposure_tool",
+        "打开/收起快速曝光提亮小工具（暗部识鸟）",
+        "非破坏性实时拉高曝光 EV 与暗部，辅助辨认逆光/林下黑鸟并联动 AI 识鸟",
+        win.toggle_exposure_tool,
+        shortcut="L",
+        icon_name="sun",
+        extra_tokens="bg tl exposure shadow light anbu shibie tiliang",
+        priority=62,
+    )
+    _add_action(
+        "act:loupe_exposure_auto",
+        "一键智能提亮暗部主体",
+        "自动测算当前鸟体（或框选区域）亮度并匹配最佳曝光与暗部提亮",
+        win.trigger_auto_exposure_boost,
+        icon_name="sun",
+        extra_tokens="zntl auto exposure shadow anbu tiliang",
+        priority=58,
+    )
+    if not _exp_params.is_identity:
+        _add_action(
+            "act:loupe_exposure_reset",
+            f"重置预览曝光提亮（当前 {_exp_params.short_label()}）",
+            "将查看页曝光补偿与暗部提亮恢复为原图 0.0 EV",
+            win.reset_exposure_boost,
+            icon_name="refresh",
+            extra_tokens="czbg reset exposure tiliang",
+            priority=59,
+        )
     _add_action(
         "act:hero_morph_toggle",
         f"{'关闭' if getattr(win, '_hero_transition_enabled', True) else '开启'}共享元素飞入转场动画",
@@ -1165,6 +1195,24 @@ def build_command_palette_entries(win) -> tuple[list[CommandPaletteEntry], Calla
         icon_name="settings",
         extra_tokens="phsz settings preferences",
         priority=45,
+    )
+    _add_action(
+        "act:cleanup_missing_photos",
+        "扫描并清理缺失原文件记录",
+        "扫描图库中本地已删除的原文件记录并一键清理（自动保护未挂载外置盘）",
+        win.open_missing_photos_cleanup_dialog,
+        icon_name="trash",
+        extra_tokens="ql qs sx missing cleanup shixiao qingli quesi",
+        priority=46,
+    )
+    _add_action(
+        "act:sort_species_taxonomy",
+        "按鸟种分类（目·科）排序",
+        "将已定种照片按目→科→种标准分类顺序排至前方，未定种自动后置（无鸟种时保持原序）",
+        lambda: win.set_sort_mode("species_taxonomy"),
+        icon_name="bird",
+        extra_tokens="px nz fl sort species taxonomy order family mu ke",
+        priority=57,
     )
     _add_action(
         "act:ui_studio",

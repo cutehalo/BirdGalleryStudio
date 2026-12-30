@@ -22,6 +22,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from bird_gallery.exposure_boost import (
+    IDENTITY_EXPOSURE,
+    ExposureBoostParams,
+    apply_exposure_boost_qimage,
+    estimate_dark_subject_boost_from_qimage,
+)
 from bird_gallery.focus_point import (
     FOCUS_SIZE_MULTIPLIERS,
     FOCUS_SIZE_SMALL,
@@ -34,6 +40,7 @@ from bird_gallery.focus_point import (
     normalize_focus_point_style,
     resolve_focus_brand_style,
 )
+from bird_gallery.gui.exposure_overlay import ExposureBoostOverlay
 from bird_gallery.gui.icons import get_svg_icon
 from bird_gallery.gui.theme import get_active_theme
 from bird_gallery.gui.workers import HighResPreviewWorker, WorkerTracker
@@ -237,8 +244,18 @@ class _ImageGraphicsView(QGraphicsView):
         self._fit_mode = True
         self._zoom_factor = 1.0  # Relative to true 1:1 physical pixels
         self._full_qimage: QImage | None = None
+        self._fit_base_qimage: QImage | None = None
+        self._placeholder_qimage: QImage | None = None
         self._full_pixmap: QPixmap | None = None
+        self._full_pixmap_params: ExposureBoostParams | None = None
         self._using_fit_pixmap = False
+
+        self._exposure_params: ExposureBoostParams = IDENTITY_EXPOSURE
+        self._exposure_bypass: bool = False
+        self._full_boost_timer = QTimer(self)
+        self._full_boost_timer.setSingleShot(True)
+        self._full_boost_timer.timeout.connect(self._ensure_full_pixmap_active)
+        self._exposure_overlay: ExposureBoostOverlay | None = None
 
         self._resize_sharpen_timer = QTimer(self)
         self._resize_sharpen_timer.setSingleShot(True)
@@ -263,6 +280,58 @@ class _ImageGraphicsView(QGraphicsView):
             self._eval_hud.adjustSize()
             self._eval_hud.move(vp_rect.left() + 14, vp_rect.top() + 12)
             self._eval_hud.raise_()
+        if self._exposure_overlay is not None and self._exposure_overlay.isVisible():
+            self._exposure_overlay.adjustSize()
+            ov_w = self._exposure_overlay.width()
+            ox = max(vp_rect.left() + 12, vp_rect.right() - ov_w - 14)
+            oy = vp_rect.top() + 12
+            self._exposure_overlay.move(ox, oy)
+            self._exposure_overlay.raise_()
+
+    def attach_exposure_overlay(self, overlay: ExposureBoostOverlay) -> None:
+        self._exposure_overlay = overlay
+        self._reposition_side_nav_zones()
+
+    def _effective_exposure(self) -> ExposureBoostParams:
+        return IDENTITY_EXPOSURE if self._exposure_bypass else self._exposure_params
+
+    def set_exposure_boost(self, params: ExposureBoostParams, *, immediate: bool = True) -> None:
+        clamped = params.clamped()
+        if clamped == self._exposure_params and immediate:
+            if not self._exposure_bypass:
+                self._refresh_exposure_display(immediate=True)
+            return
+        self._exposure_params = clamped
+        self._refresh_exposure_display(immediate=immediate)
+
+    def set_exposure_bypass(self, bypass: bool) -> None:
+        b = bool(bypass)
+        if b == self._exposure_bypass:
+            return
+        self._exposure_bypass = b
+        self._refresh_exposure_display(immediate=True)
+
+    def estimate_auto_exposure(self) -> ExposureBoostParams:
+        src = self._full_qimage if (self._full_qimage is not None and not self._full_qimage.isNull()) else self._placeholder_qimage
+        return estimate_dark_subject_boost_from_qimage(src, crop_box_norm=self._crop_box_norm)
+
+    def _refresh_exposure_display(self, *, immediate: bool = True) -> None:
+        if self._full_qimage is not None and not self._full_qimage.isNull():
+            if self._fit_mode:
+                self._full_boost_timer.stop()
+                self._render_crisp_fit_pixmap(reuse_base=True)
+            else:
+                pix_count = self._full_qimage.width() * self._full_qimage.height()
+                if immediate or pix_count <= 4_000_000:
+                    self._full_boost_timer.stop()
+                    self._ensure_full_pixmap_active()
+                else:
+                    self._full_boost_timer.start(25)
+            return
+
+        if self._placeholder_qimage is not None and not self._placeholder_qimage.isNull():
+            boosted = apply_exposure_boost_qimage(self._placeholder_qimage, self._effective_exposure())
+            self._pixmap_item.setPixmap(QPixmap.fromImage(boosted))
 
     def _dpr(self) -> float:
         return max(1.0, float(self.devicePixelRatioF() or 1.0))
@@ -616,11 +685,20 @@ class _ImageGraphicsView(QGraphicsView):
 
     def set_placeholder_pixmap(self, pixmap: QPixmap) -> None:
         """Show a quick low-res thumbnail placeholder while full-res decodes in background."""
+        self._full_boost_timer.stop()
         self._full_qimage = None
+        self._fit_base_qimage = None
         self._full_pixmap = None
+        self._full_pixmap_params = None
         self._using_fit_pixmap = False
-        self._pixmap_item.setPixmap(pixmap)
-        self._scene.setSceneRect(QRectF(pixmap.rect()))
+        self._placeholder_qimage = pixmap.toImage() if not pixmap.isNull() else None
+        eff = self._effective_exposure()
+        if not eff.is_identity and self._placeholder_qimage is not None and not self._placeholder_qimage.isNull():
+            display_pix = QPixmap.fromImage(apply_exposure_boost_qimage(self._placeholder_qimage, eff))
+        else:
+            display_pix = pixmap
+        self._pixmap_item.setPixmap(display_pix)
+        self._scene.setSceneRect(QRectF(display_pix.rect()))
         self._sync_focus_point_overlay()
         self._sync_focus_eval_overlay()
         self._fit_mode = True
@@ -633,8 +711,12 @@ class _ImageGraphicsView(QGraphicsView):
         """Display a full-resolution QImage with HiDPI physical-pixel alignment."""
         if qimg.isNull():
             return
+        self._full_boost_timer.stop()
         self._full_qimage = qimg
+        self._fit_base_qimage = None
+        self._placeholder_qimage = None
         self._full_pixmap = None  # Built lazily when zooming / entering 1:1
+        self._full_pixmap_params = None
         if self._fit_mode:
             self._render_crisp_fit_pixmap()
         else:
@@ -645,10 +727,13 @@ class _ImageGraphicsView(QGraphicsView):
         if self._full_qimage is None or self._full_qimage.isNull():
             return not self._pixmap_item.pixmap().isNull()
         dpr = self._dpr()
-        if self._full_pixmap is None:
-            pix = QPixmap.fromImage(self._full_qimage)
+        eff = self._effective_exposure()
+        if self._full_pixmap is None or self._full_pixmap_params != eff:
+            render_img = apply_exposure_boost_qimage(self._full_qimage, eff)
+            pix = QPixmap.fromImage(render_img)
             pix.setDevicePixelRatio(dpr)
             self._full_pixmap = pix
+            self._full_pixmap_params = eff
         if self._using_fit_pixmap or self._pixmap_item.pixmap().cacheKey() != self._full_pixmap.cacheKey():
             self._pixmap_item.setPixmap(self._full_pixmap)
             logical_w = self._full_qimage.width() / dpr
@@ -660,7 +745,7 @@ class _ImageGraphicsView(QGraphicsView):
             self._sync_focus_eval_overlay()
         return True
 
-    def _render_crisp_fit_pixmap(self) -> None:
+    def _render_crisp_fit_pixmap(self, *, reuse_base: bool = False) -> None:
         """Downscale full QImage once with Qt SmoothTransformation to exact physical viewport pixels."""
         if not self._fit_mode or self._full_qimage is None or self._full_qimage.isNull():
             return
@@ -678,16 +763,21 @@ class _ImageGraphicsView(QGraphicsView):
         orig_h = self._full_qimage.height()
 
         if orig_w > phys_w or orig_h > phys_h:
-            scaled_qimg = self._full_qimage.scaled(
-                phys_w,
-                phys_h,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            fit_pix = QPixmap.fromImage(scaled_qimg)
+            if reuse_base and self._fit_base_qimage is not None and not self._fit_base_qimage.isNull():
+                scaled_qimg = self._fit_base_qimage
+            else:
+                scaled_qimg = self._full_qimage.scaled(
+                    phys_w,
+                    phys_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self._fit_base_qimage = scaled_qimg
+            boosted_qimg = apply_exposure_boost_qimage(scaled_qimg, self._effective_exposure())
+            fit_pix = QPixmap.fromImage(boosted_qimg)
             fit_pix.setDevicePixelRatio(dpr)
             self._pixmap_item.setPixmap(fit_pix)
-            self._scene.setSceneRect(QRectF(0.0, 0.0, scaled_qimg.width() / dpr, scaled_qimg.height() / dpr))
+            self._scene.setSceneRect(QRectF(0.0, 0.0, boosted_qimg.width() / dpr, boosted_qimg.height() / dpr))
             self._using_fit_pixmap = True
             self._sync_crop_rect_overlay()
             self._sync_focus_point_overlay()
@@ -697,6 +787,7 @@ class _ImageGraphicsView(QGraphicsView):
             self.zoom_changed.emit(self._zoom_factor)
         else:
             # Image is smaller than viewport: show crisp 1:1 physical pixels centered
+            self._fit_base_qimage = None
             self._ensure_full_pixmap_active()
             self.resetTransform()
             self._zoom_factor = 1.0
@@ -844,6 +935,8 @@ class LoupePreviewWidget(QWidget):
     evaluate_current_focus_requested = Signal()
     ai_crop_region_changed = Signal(object)
     ai_crop_region_finished = Signal(object)
+    exposure_boost_changed = Signal(object, bool)  # (ExposureBoostParams, sync_ai_enabled)
+    exposure_ai_identify_requested = Signal()
 
     _MAX_RAM_CACHE = 3
 
@@ -920,6 +1013,19 @@ class LoupePreviewWidget(QWidget):
         self.btn_eval_focus.clicked.connect(self.evaluate_current_focus_requested.emit)
         top_layout.addWidget(self.btn_eval_focus)
 
+        self.btn_exposure_boost = QPushButton("曝光提亮")
+        self.btn_exposure_boost.setObjectName("SubHeaderToggleBtn")
+        self.btn_exposure_boost.setCheckable(True)
+        self.btn_exposure_boost.setChecked(False)
+        self.btn_exposure_boost.setIconSize(QSize(14, 14))
+        self.btn_exposure_boost.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_exposure_boost.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_exposure_boost.setToolTip(
+            "打开/收起快速曝光与暗部提亮小工具（快捷键 L，仅实时预览与辅助识鸟，绝不修改原图）"
+        )
+        self.btn_exposure_boost.toggled.connect(self._on_exposure_btn_toggled)
+        top_layout.addWidget(self.btn_exposure_boost)
+
         self.lbl_zoom = QLabel("100%")
         self.lbl_zoom.setObjectName("LoupeZoomBadge")
         self.lbl_zoom.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -942,6 +1048,15 @@ class LoupePreviewWidget(QWidget):
         self.canvas.next_zone_clicked.connect(self.next_requested.emit)
         layout.addWidget(self.canvas, 1)
 
+        self.exposure_overlay = ExposureBoostOverlay(self.canvas)
+        self.exposure_overlay.params_changed.connect(self._on_exposure_params_changed)
+        self.exposure_overlay.compare_toggled.connect(self.canvas.set_exposure_bypass)
+        self.exposure_overlay.auto_boost_requested.connect(self._on_auto_exposure_requested)
+        self.exposure_overlay.ai_identify_requested.connect(self.exposure_ai_identify_requested.emit)
+        self.exposure_overlay.ai_sync_toggled.connect(self._on_exposure_ai_sync_toggled)
+        self.exposure_overlay.closed_requested.connect(lambda: self.toggle_exposure_tool(False))
+        self.canvas.attach_exposure_overlay(self.exposure_overlay)
+
         self.btn_fit.clicked.connect(self.canvas.fit_to_window)
         self.btn_100.clicked.connect(self.canvas.zoom_100)
         self.apply_theme()
@@ -954,6 +1069,67 @@ class LoupePreviewWidget(QWidget):
         self.canvas.next_nav_zone.update()
         self.btn_back.setIcon(get_svg_icon("back", color=tok.text_primary, size=14))
         self.btn_edit_tags.setIcon(get_svg_icon("tag", color=tok.text_primary, size=14))
+        self.exposure_overlay.apply_theme()
+        self._sync_exposure_btn_visual()
+
+    def _sync_exposure_btn_visual(self) -> None:
+        tok = get_active_theme()
+        params = self.exposure_overlay.current_params()
+        panel_open = self.exposure_overlay.isVisible()
+        active = panel_open or not params.is_identity
+        self.btn_exposure_boost.blockSignals(True)
+        self.btn_exposure_boost.setChecked(panel_open)
+        self.btn_exposure_boost.blockSignals(False)
+        if not params.is_identity:
+            self.btn_exposure_boost.setText(f"提亮 {params.short_label()}")
+        else:
+            self.btn_exposure_boost.setText("曝光提亮")
+        icon_col = tok.primary if active else tok.text_primary
+        self.btn_exposure_boost.setIcon(get_svg_icon("sun", color=icon_col, size=14))
+
+    def _on_exposure_btn_toggled(self, checked: bool) -> None:
+        self.toggle_exposure_tool(checked)
+
+    def toggle_exposure_tool(self, visible: bool | None = None) -> bool:
+        target = (not self.exposure_overlay.isVisible()) if visible is None else bool(visible)
+        self.exposure_overlay.setVisible(target)
+        if target:
+            self.canvas._reposition_side_nav_zones()
+        self._sync_exposure_btn_visual()
+        return target
+
+    def set_ai_identify_available(self, available: bool) -> None:
+        self.exposure_overlay.set_ai_available(available)
+        if self.exposure_overlay.isVisible():
+            self.canvas._reposition_side_nav_zones()
+
+    def current_exposure_boost(self) -> tuple[ExposureBoostParams, bool]:
+        return self.exposure_overlay.current_params(), self.exposure_overlay.ai_sync_enabled()
+
+    def set_exposure_boost(self, params: ExposureBoostParams, *, open_panel: bool = False) -> None:
+        self.exposure_overlay.set_params(params, emit=True)
+        if open_panel:
+            self.toggle_exposure_tool(True)
+
+    def reset_exposure_boost(self) -> None:
+        self.canvas.set_exposure_bypass(False)
+        self.exposure_overlay.reset_params()
+
+    def trigger_auto_exposure_boost(self, *, open_panel: bool = True) -> ExposureBoostParams:
+        est = self.canvas.estimate_auto_exposure()
+        self.set_exposure_boost(est, open_panel=open_panel)
+        return est
+
+    def _on_auto_exposure_requested(self) -> None:
+        self.trigger_auto_exposure_boost(open_panel=True)
+
+    def _on_exposure_params_changed(self, params: ExposureBoostParams, immediate: bool) -> None:
+        self.canvas.set_exposure_boost(params, immediate=immediate)
+        self._sync_exposure_btn_visual()
+        self.exposure_boost_changed.emit(params, self.exposure_overlay.ai_sync_enabled())
+
+    def _on_exposure_ai_sync_toggled(self, enabled: bool) -> None:
+        self.exposure_boost_changed.emit(self.exposure_overlay.current_params(), bool(enabled))
 
     def set_ai_crop_mode(self, enabled: bool) -> None:
         self.canvas.set_crop_mode(enabled)
@@ -1045,6 +1221,8 @@ class LoupePreviewWidget(QWidget):
         self._current_path = str(path)
         if prev_path != self._current_path:
             self.canvas.clear_crop_region()
+            if not self.exposure_overlay.keep_across_photos() and not self.exposure_overlay.current_params().is_identity:
+                self.reset_exposure_boost()
         self._refresh_current_focus_points()
 
         if self._active_worker is not None:

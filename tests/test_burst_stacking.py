@@ -472,3 +472,47 @@ def test_disk_folder_delete_burst_expand_pin_and_delete_preserves_scroll(
     finally:
         win.close()
         app.processEvents()
+
+
+def test_burst_stacking_never_leaves_middle_frame_unstacked(tmp_path: Path) -> None:
+    d = tmp_path / "burst_gap_fix"
+    d.mkdir()
+
+    # Case A: 3787 & 3789 have no BurstUUID (edited/time-gap), while middle 3788 has a single-frame BurstUUID
+    p7 = _make_photo(
+        d, "DSC03787-NR.JPG", taken_at="2026-11-15T10:05:12", taken_at_ms=100,
+        camera_make="Sony Corporation", camera_model="ILCE-6700", burst_group_id=None,
+    )
+    p8 = _make_photo(
+        d, "DSC03788.JPG", taken_at="2026-11-15T10:05:12", taken_at_ms=220,
+        camera_make="SONY", camera_model="ILCE-6700", burst_group_id="sony:solo_mid_uuid", burst_seq=2,
+        release_mode="Continuous",
+    )
+    p9 = _make_photo(
+        d, "DSC03789-NR.JPG", taken_at="2026-11-15T10:05:12", taken_at_ms=340,
+        camera_make="Sony Corporation", camera_model="ILCE-6700", burst_group_id=None,
+    )
+    st_a, _, bc_a = build_gallery_stacks([p7, p8, p9], stack_jpg_raw=False, stack_bursts=True)
+    assert bc_a == 1
+    assert len(st_a) == 1
+    assert {m.file_name for m in st_a[0].members} == {"DSC03787-NR.JPG", "DSC03788.JPG", "DSC03789-NR.JPG"}
+
+    # Case B: 3787 & 3789 share a camera BurstUUID, while middle 3788 lacks BurstUUID (un-backfilled/stripped)
+    q7 = _make_photo(
+        d, "DSC04787.JPG", taken_at="2026-11-15T11:00:01", taken_at_ms=100,
+        camera_make="SONY", camera_model="ILCE-6700", burst_group_id="sony:pair_uuid", burst_seq=1,
+        release_mode="Continuous",
+    )
+    q8 = _make_photo(
+        d, "DSC04788.JPG", taken_at="2026-11-15T11:00:01", taken_at_ms=220,
+        camera_make="SONY", camera_model="ILCE-6700", burst_group_id=None,
+    )
+    q9 = _make_photo(
+        d, "DSC04789.JPG", taken_at="2026-11-15T11:00:01", taken_at_ms=340,
+        camera_make="SONY", camera_model="ILCE-6700", burst_group_id="sony:pair_uuid", burst_seq=3,
+        release_mode="Continuous",
+    )
+    st_b, _, bc_b = build_gallery_stacks([q7, q8, q9], stack_jpg_raw=False, stack_bursts=True)
+    assert bc_b == 1
+    assert len(st_b) == 1
+    assert {m.file_name for m in st_b[0].members} == {"DSC04787.JPG", "DSC04788.JPG", "DSC04789.JPG"}

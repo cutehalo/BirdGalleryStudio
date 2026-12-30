@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import replace
+from datetime import datetime
 import os
 from pathlib import Path
 import uuid
@@ -54,6 +55,13 @@ from PySide6.QtWidgets import (
 
 from bird_gallery.birdtrace_ai import BirdTraceInferenceResult, is_birdtrace_installed
 from bird_gallery.catalog import CatalogService
+from bird_gallery.catalog_maintenance import (
+    CleanupResult,
+    cleanup_missing_photo_records,
+    is_volume_mounted,
+    partition_missing_opened_records,
+)
+from bird_gallery.species_sorting import build_taxonomy_rank_maps, sort_photos_by_species_taxonomy
 from bird_gallery.checklists import PersonalChecklistService
 from bird_gallery.config import EngineConfig
 from bird_gallery.db import GalleryDatabase
@@ -97,6 +105,8 @@ from bird_gallery.gui.hero_transition import HeroTransitionOverlay, compute_aspe
 from bird_gallery.gui.icons import clear_icon_cache, get_svg_icon
 from bird_gallery.gui.inspector_panel import InspectorPanel
 from bird_gallery.gui.metadata_clipboard_dialog import CopyMetadataDialog
+from bird_gallery.gui.missing_photos_dialog import MissingPhotosCleanupDialog
+from bird_gallery.gui.species_scrubber import GridSpeciesScrubberOverlay
 from bird_gallery.gui.stealth_share_dialog import StealthShareDialog
 from bird_gallery.gui import liquid_glass as _liquid_glass
 from bird_gallery.gui.liquid_glass import LiquidGlassBackdropFrame
@@ -352,6 +362,7 @@ class MainWindow(QMainWindow):
             self.db.get_setting(TAXONOMY_STANDARD_SETTING_KEY, TAXONOMY_STANDARD_AVILIST)
         )
         self.taxonomy = TaxonomyMapper(taxonomy_csv, display_standard=self._taxonomy_standard)
+        self._taxonomy_rank_maps = build_taxonomy_rank_maps(self.taxonomy)
         self.catalog = CatalogService(self.db, self.taxonomy, self.config)
         self.ebird_service = EBirdLocationService(self.db)
         self.checklist_service = PersonalChecklistService(self.db, self.taxonomy, self.ebird_service)
@@ -466,6 +477,7 @@ class MainWindow(QMainWindow):
         self._scrub_prefetch_timer.timeout.connect(self._prefetch_hovered_burst_frames)
 
         self._syncing_selection = False
+        self._cleaning_missing_guard = False
         self._swallow_grid_burst_release: bool = False
         self._swallow_filmstrip_burst_release: bool = False
 
@@ -510,6 +522,8 @@ class MainWindow(QMainWindow):
             self._hero_overlay.cancel()
         if hasattr(self, "selection_dock"):
             self.selection_dock.reposition()
+        if hasattr(self, "species_scrubber"):
+            self.species_scrubber.reposition()
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._toast.reposition()
 
@@ -843,6 +857,11 @@ class MainWindow(QMainWindow):
         self.act_sync_edited.triggered.connect(lambda: self.sync_edited_derivatives_now(silent_if_none=False))
         self.toolbox_menu.addAction(self.act_sync_edited)
 
+        self.act_cleanup_missing = QAction("扫描并清理缺失原文件记录...", self)
+        self.act_cleanup_missing.setToolTip("扫描图库中本地原文件已被手动删除的失效记录并一键清理（自动保护未挂载外置盘）")
+        self.act_cleanup_missing.triggered.connect(self.open_missing_photos_cleanup_dialog)
+        self.toolbox_menu.addAction(self.act_cleanup_missing)
+
         self.act_export = QAction("按鸟种归档导出", self)
         self.act_export.setToolTip("按「目 / 科 / 鸟种」目录结构自动导出已归类鸟片")
         self.act_export.triggered.connect(self._prompt_export_archive)
@@ -938,7 +957,8 @@ class MainWindow(QMainWindow):
         self.combo_sort.addItem("最新拍摄", "taken_at_desc")
         self.combo_sort.addItem("最早拍摄", "taken_at_asc")
         self.combo_sort.addItem("文件名", "name_asc")
-        self.combo_sort.currentIndexChanged.connect(self._reload_grid)
+        self.combo_sort.addItem("鸟种分类 (目·科)", "species_taxonomy")
+        self.combo_sort.currentIndexChanged.connect(self._on_sort_combo_changed)
         h_layout.addWidget(self.combo_sort)
 
         lbl_zoom_hint = QLabel("尺寸")
@@ -1220,9 +1240,13 @@ class MainWindow(QMainWindow):
         self.selection_dock.repository_requested.connect(lambda: self.open_repository_dialog())
         self.selection_dock.delete_requested.connect(self._dock_delete_selection)
         self.selection_dock.clear_selection_requested.connect(self.grid_list.clearSelection)
-        self.grid_list.verticalScrollBar().valueChanged.connect(
-            lambda _v: self._center_sub_header.schedule_bleed_refresh()
+        self.species_scrubber = GridSpeciesScrubberOverlay(
+            self.grid_list.viewport(),
+            stickers=getattr(self.navigator, "_stickers", None),
+            taxonomy=self.taxonomy,
         )
+        self.species_scrubber.jump_to_row_requested.connect(self._jump_grid_to_species_row)
+        self.grid_list.verticalScrollBar().valueChanged.connect(self._on_grid_scrollbar_moved)
         self.center_stack.addWidget(self.grid_list)
         self._center_sub_header.set_bleed_source(self.center_stack)
 
@@ -1317,6 +1341,11 @@ class MainWindow(QMainWindow):
         self.loupe_widget.ai_crop_region_finished.connect(
             lambda box: self.inspector.set_ai_crop_region(box, auto_identify=True)
         )
+        self.loupe_widget.exposure_boost_changed.connect(
+            lambda params, sync_ai: self.inspector.set_ai_exposure_boost(params, sync_enabled=sync_ai)
+        )
+        self.loupe_widget.exposure_ai_identify_requested.connect(self.inspector.trigger_ai_identify)
+        self.loupe_widget.set_ai_identify_available(is_birdtrace_installed(self.db_path.parent))
         self.inspector.set_session_ai_hooks(
             self._get_session_ai_result,
             self._save_manual_loupe_ai_result,
@@ -1362,6 +1391,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("B"), self).activated.connect(lambda: self._switch_center_mode(2))
         QShortcut(QKeySequence("C"), self).activated.connect(self._shortcut_compare_photos)
         QShortcut(QKeySequence("S"), self).activated.connect(self._shortcut_toggle_burst_stack)
+        QShortcut(QKeySequence("L"), self).activated.connect(self._shortcut_toggle_exposure_tool)
         QShortcut(QKeySequence(Qt.Key.Key_Tab), self).activated.connect(self._shortcut_toggle_zen_mode)
         QShortcut(QKeySequence("["), self).activated.connect(self._shortcut_toggle_left_sidebar)
         QShortcut(QKeySequence("]"), self).activated.connect(self._shortcut_toggle_right_sidebar)
@@ -1545,6 +1575,8 @@ class MainWindow(QMainWindow):
         self.inspector.apply_theme()
         if hasattr(self, "selection_dock"):
             self.selection_dock.apply_theme()
+        if hasattr(self, "species_scrubber"):
+            self.species_scrubber.apply_theme()
         self.navigator.refresh()
 
         # Re-render ONLY visible cached cards lazily with new skin geometry / backdrop (O(1)!)
@@ -1585,6 +1617,8 @@ class MainWindow(QMainWindow):
         self.inspector.apply_theme()
         if hasattr(self, "selection_dock"):
             self.selection_dock.apply_theme()
+        if hasattr(self, "species_scrubber"):
+            self.species_scrubber.apply_theme()
         self.navigator.refresh()
         self._placeholder_cache.clear()
         self._card_icon_cache.clear()
@@ -1986,6 +2020,14 @@ class MainWindow(QMainWindow):
             burst_gap_ms=self._burst_gap_ms,
             expanded_stack_ids=self._expanded_burst_ids,
         )
+        if hasattr(self, "combo_sort") and str(self.combo_sort.currentData() or "") == "species_taxonomy":
+            primary_to_stack = {st.primary.file_path: st for st in stacks}
+            sorted_primaries = sort_photos_by_species_taxonomy(
+                [st.primary for st in stacks],
+                self.taxonomy,
+                rank_maps=self._taxonomy_rank_maps,
+            )
+            stacks = [primary_to_stack[p.file_path] for p in sorted_primaries]
         self._current_stacks = stacks
         self._current_photos = [st.primary for st in self._current_stacks]
         self._stack_by_primary_path = {st.primary.file_path: st for st in self._current_stacks}
@@ -2135,6 +2177,7 @@ class MainWindow(QMainWindow):
 
     def _on_ai_model_changed(self) -> None:
         installed = self.inspector.refresh_ai_model_availability()
+        self.loupe_widget.set_ai_identify_available(installed)
         if not installed:
             self.loupe_widget.set_ai_crop_mode(False)
             self.loupe_widget.clear_ai_crop_region()
@@ -2571,6 +2614,46 @@ class MainWindow(QMainWindow):
             anchor_viewport_y=anchor_viewport_y,
         )
 
+    def _on_sort_combo_changed(self) -> None:
+        if self._disk_preview_mode and self._raw_disk_records:
+            self._rebuild_disk_preview_from_cache(preserve_selection=True)
+            return
+        self._reload_grid()
+
+    def _on_grid_scrollbar_moved(self, _value: int) -> None:
+        self._center_sub_header.schedule_bleed_refresh()
+        self._sync_grid_species_scrubber(show_badge=True)
+
+    def _sync_grid_species_scrubber(self, *, show_badge: bool) -> None:
+        if not hasattr(self, "species_scrubber"):
+            return
+        if not self._current_photos:
+            self.species_scrubber.set_photos([])
+            return
+        vis_start, vis_end = self.grid_list.visible_row_range()
+        if vis_end < vis_start:
+            vis_start, vis_end = 0, min(len(self._current_photos) - 1, 24)
+        sb = self.grid_list.verticalScrollBar()
+        max_v = max(0, sb.maximum())
+        frac = (sb.value() / float(max_v)) if max_v > 0 else 0.0
+        self.species_scrubber.notify_scroll_position(vis_start, vis_end, frac, show_badge=show_badge)
+
+    def _jump_grid_to_species_row(self, row: int) -> None:
+        if not (0 <= row < len(self._current_photos)):
+            return
+        idx = self._grid_model.index(row, 0)
+        if idx.isValid():
+            self.grid_list.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtTop)
+            self._sync_grid_species_scrubber(show_badge=True)
+
+    def set_sort_mode(self, sort_key: str) -> None:
+        idx = self.combo_sort.findData(sort_key)
+        if idx >= 0:
+            if self.combo_sort.currentIndex() != idx:
+                self.combo_sort.setCurrentIndex(idx)
+            else:
+                self._on_sort_combo_changed()
+
     def _reload_grid(
         self,
         *,
@@ -2726,6 +2809,9 @@ class MainWindow(QMainWindow):
                 self._format_view_count_text(len(self._current_photos), raw_cnt, 0, 0)
             )
             self._refresh_focus_filter_bar()
+            if hasattr(self, "species_scrubber"):
+                self.species_scrubber.set_photos(self._current_photos)
+                self._sync_grid_species_scrubber(show_badge=False)
         else:
             tot = max(self._grid_loading_total, len(self._last_unfiltered_records))
             self.lbl_view_count.setText(
@@ -2756,6 +2842,14 @@ class MainWindow(QMainWindow):
             pair_count, burst_count = self._apply_photo_stacks(filtered_records)
         else:
             filtered_records = all_raw
+            if hasattr(self, "combo_sort") and str(self.combo_sort.currentData() or "") == "species_taxonomy":
+                primary_to_stack = {st.primary.file_path: st for st in precomputed_stacks}
+                sorted_primaries = sort_photos_by_species_taxonomy(
+                    [st.primary for st in precomputed_stacks],
+                    self.taxonomy,
+                    rank_maps=self._taxonomy_rank_maps,
+                )
+                precomputed_stacks = [primary_to_stack[p.file_path] for p in sorted_primaries]
             self._current_stacks = precomputed_stacks
             self._current_photos = [st.primary for st in precomputed_stacks]
             self._stack_by_primary_path = {st.primary.file_path: st for st in precomputed_stacks}
@@ -2989,6 +3083,7 @@ class MainWindow(QMainWindow):
 
     def _on_grid_viewport_rows_changed(self, first_row: int, last_row: int) -> None:
         self._schedule_viewport_thumbnails(first_row, last_row)
+        self._sync_grid_species_scrubber(show_badge=True)
 
     @staticmethod
     def _sample_burst_frames(stack: PhotoStack, max_samples: int = 16) -> list[tuple[int, PhotoRecord]]:
@@ -3349,6 +3444,14 @@ class MainWindow(QMainWindow):
                 vis_start, vis_end = 0, 36
             self._schedule_viewport_thumbnails(vis_start, vis_end)
 
+        if hasattr(self, "species_scrubber"):
+            self.species_scrubber.set_providers(
+                stickers=getattr(self.navigator, "_stickers", None),
+                taxonomy=self.taxonomy,
+            )
+            self.species_scrubber.set_photos(self._current_photos)
+            self._sync_grid_species_scrubber(show_badge=False)
+
     def _on_thumb_batch_ready(self, req_id: int, batch: list[tuple[int, str, QImage]]) -> None:
         if req_id != self._view_request_id:
             return
@@ -3441,8 +3544,7 @@ class MainWindow(QMainWindow):
                 self._syncing_selection = False
             self.inspector.set_selected_photos([self._current_photos[row]])
         photo = self._current_photos[row]
-        self.loupe_widget.display_photo_record(photo)
-        self._sync_loupe_focus_eval(photo)
+        self._display_photo_in_loupe(photo, auto_clean_missing=True)
 
     def _shortcut_delete_photos(self) -> None:
         if self._focus_in_text_editor():
@@ -3653,12 +3755,192 @@ class MainWindow(QMainWindow):
 
         return len(trashed_paths)
 
+    def _apply_removed_photo_paths_to_views(
+        self,
+        removed_paths: set[str],
+        *,
+        first_idx: int = 0,
+        next_surviving_path: str | None = None,
+        saved_scroll_y: int | None = None,
+    ) -> None:
+        """Evict caches and refresh navigator/grid/loupe smoothly after DB records or disk photos are removed."""
+        if not removed_paths:
+            return
+        if saved_scroll_y is None:
+            saved_scroll_y = self.grid_list.verticalScrollBar().value()
+
+        self.loupe_widget.release_file_handles(removed_paths)
+        for k in [k for k in self._qimage_cache if k[0] in removed_paths]:
+            self._qimage_cache.pop(k, None)
+        self._evict_card_icon_cache_for_paths(removed_paths)
+
+        was_loupe = self.center_stack.currentIndex() == 1
+        sel_paths = {next_surviving_path} if next_surviving_path else None
+        if self._disk_preview_mode:
+            if self._raw_disk_records:
+                self._raw_disk_records = [r for r in self._raw_disk_records if r.file_path not in removed_paths]
+                self._raw_disk_total_count = max(0, self._raw_disk_total_count - len(removed_paths))
+                self._rebuild_disk_preview_from_cache(
+                    explicit_selected_paths=sel_paths,
+                    restore_scroll_y=saved_scroll_y,
+                )
+            else:
+                remaining = [r for r in self._current_photos if r.file_path not in removed_paths]
+                self._apply_photo_stacks(remaining)
+                self.lbl_view_count.setText(f"共 {len(self._current_photos)} 张")
+                self._populate_grid_items(
+                    preserve_selection=False,
+                    explicit_selected_paths=sel_paths,
+                    restore_scroll_y=saved_scroll_y,
+                )
+            self.navigator.refresh()
+        else:
+            self.navigator.refresh()
+            self._reload_grid(
+                explicit_selected_paths=sel_paths,
+                restore_scroll_y=saved_scroll_y,
+            )
+            if self.center_stack.currentIndex() == 2:
+                self.field_guide_view.refresh()
+
+        if self._current_photos:
+            if next_surviving_path:
+                next_row = next(
+                    (i for i, r in enumerate(self._current_photos) if r.file_path == next_surviving_path),
+                    max(0, min(first_idx, len(self._current_photos) - 1)),
+                )
+            else:
+                next_row = max(0, min(first_idx, len(self._current_photos) - 1))
+            self._syncing_selection = True
+            try:
+                self.grid_list.select_rows_batch([next_row], clear_first=True)
+                if next_row < self.filmstrip.count():
+                    self.filmstrip.setCurrentRow(next_row)
+                    self.filmstrip.select_rows_batch([next_row], clear_first=True)
+                sb = self.grid_list.verticalScrollBar()
+                sb.setValue(max(0, min(saved_scroll_y, sb.maximum())))
+            finally:
+                self._syncing_selection = False
+            self.inspector.set_selected_photos(self._get_selected_photos() or [self._current_photos[next_row]])
+            if was_loupe:
+                self.loupe_widget.display_photo_record(self._current_photos[next_row])
+                self._sync_loupe_focus_eval(self._current_photos[next_row])
+        else:
+            self.inspector.set_selected_photos([])
+            self.loupe_widget.set_focus_eval_result(None)
+            if was_loupe:
+                self._switch_center_mode(0)
+
+    def _cleanup_missing_photo_on_open(self, photo: PhotoRecord) -> bool:
+        """Clean up a missing photo record discovered when the user manually opens it.
+
+        Returns True when the record was missing (cleaned or warned) so callers stop normal open.
+        """
+        if not photo.file_path or os.path.isfile(photo.file_path):
+            return False
+
+        st = self._stack_by_primary_path.get(photo.file_path)
+        members = list(st.members) if st is not None else [photo]
+        mounted_missing, unmounted_missing = partition_missing_opened_records(photo, stack_members=members)
+
+        # Case 1: Indexed photo record(s) whose files were deleted on a mounted drive -> auto-clean immediately
+        if mounted_missing:
+            if self._cleaning_missing_guard:
+                return True
+            self._cleaning_missing_guard = True
+            try:
+                removed_paths = {r.file_path for r in mounted_missing}
+                first_idx = next(
+                    (i for i, r in enumerate(self._current_photos) if r.file_path == photo.file_path),
+                    0,
+                )
+                next_surviving_path: str | None = None
+                for idx in range(first_idx + 1, len(self._current_photos)):
+                    cand = self._current_photos[idx]
+                    if cand.file_path not in removed_paths:
+                        next_surviving_path = cand.file_path
+                        break
+                if next_surviving_path is None:
+                    for idx in range(first_idx - 1, -1, -1):
+                        cand = self._current_photos[idx]
+                        if cand.file_path not in removed_paths:
+                            next_surviving_path = cand.file_path
+                            break
+
+                res = cleanup_missing_photo_records(self.db, mounted_missing, thumb_dir=self.thumbnail_dir)
+                self._apply_removed_photo_paths_to_views(
+                    removed_paths,
+                    first_idx=first_idx,
+                    next_surviving_path=next_surviving_path,
+                )
+                names = "、".join(r.file_name for r in mounted_missing[:3])
+                if len(mounted_missing) > 3:
+                    names += f" 等 {len(mounted_missing)} 项"
+                self._notify_toast(
+                    f"🧹 原文件已不存在，已自动清理 {res.removed_db_count} 条失效图库记录：{names}",
+                    duration_ms=3400,
+                )
+            finally:
+                self._cleaning_missing_guard = False
+            return True
+
+        # Case 2: Indexed photo on an unmounted external/network drive -> protect DB record, notify user
+        if unmounted_missing:
+            self.loupe_widget.display_photo_record(photo)
+            self.loupe_widget.set_focus_eval_result(None)
+            self._notify_toast(
+                f"⚠ 所在磁盘未挂载（{photo.file_name}），已跳过自动清理；如需强制移除请使用「工具箱 → 扫描并清理缺失原文件记录」",
+                duration_ms=4200,
+            )
+            return True
+
+        # Case 3: Unimported disk-preview file deleted outside app -> evict from active disk view
+        if photo.photo_id is None and is_volume_mounted(photo.file_path):
+            if self._cleaning_missing_guard:
+                return True
+            self._cleaning_missing_guard = True
+            try:
+                first_idx = next(
+                    (i for i, r in enumerate(self._current_photos) if r.file_path == photo.file_path),
+                    0,
+                )
+                self._apply_removed_photo_paths_to_views({photo.file_path}, first_idx=first_idx)
+                self._notify_toast(f"🧹 原文件已不存在，已从当前目录视图移除：{photo.file_name}", duration_ms=3000)
+            finally:
+                self._cleaning_missing_guard = False
+            return True
+
+        return False
+
+    def _display_photo_in_loupe(self, photo: PhotoRecord, *, auto_clean_missing: bool = True) -> bool:
+        """Display *photo* in Loupe; if manually opened and missing on disk, clean up automatically."""
+        if auto_clean_missing and self._cleanup_missing_photo_on_open(photo):
+            return False
+        self.loupe_widget.display_photo_record(photo)
+        self._sync_loupe_focus_eval(photo)
+        return True
+
+    def open_missing_photos_cleanup_dialog(self) -> None:
+        """Open the interactive Missing Source Photos audit & cleanup dialog."""
+        dlg = MissingPhotosCleanupDialog(self.db, self.thumbnail_dir, parent=self)
+        dlg.records_cleaned.connect(self._on_missing_records_cleaned)
+        dlg.exec()
+
+    def _on_missing_records_cleaned(self, result: CleanupResult) -> None:
+        if result.removed_db_count <= 0:
+            return
+        self._apply_removed_photo_paths_to_views(set(result.removed_file_paths))
+        thumb_note = f"及 {result.removed_thumb_count} 个残留缩略图" if result.removed_thumb_count else ""
+        self._notify_toast(
+            f"✓ 已清理 {result.removed_db_count} 条缺失原文件记录{thumb_note}",
+            duration_ms=3400,
+        )
+
     def _refresh_loupe_from_selection(self) -> None:
         selected = self._get_selected_photos()
         target = selected[0] if selected else (self._current_photos[0] if self._current_photos else None)
         if target is not None:
-            self.loupe_widget.display_photo_record(target)
-            self._sync_loupe_focus_eval(target)
+            self._display_photo_in_loupe(target, auto_clean_missing=True)
         else:
             self.loupe_widget.set_focus_eval_result(None)
 
@@ -3887,6 +4169,23 @@ class MainWindow(QMainWindow):
         self._active_scan_worker = worker
         self._worker_tracker.start(worker)
 
+    @staticmethod
+    def _photo_effective_time_key(rec: PhotoRecord) -> tuple[str, int, str]:
+        raw_ta = (rec.exif.taken_at or "").strip()
+        m_date = (rec.manual_date or "").strip()
+        if m_date and raw_ta[:10] != m_date:
+            ts = m_date + (raw_ta[10:] if len(raw_ta) > 10 else "T00:00:00")
+        elif raw_ta:
+            ts = raw_ta
+        elif (rec.taken_date or "").strip():
+            ts = rec.taken_date.strip() + "T00:00:00"
+        elif rec.file_mtime and rec.file_mtime > 0:
+            ts = datetime.fromtimestamp(rec.file_mtime).strftime("%Y-%m-%dT%H:%M:%S")
+        else:
+            ts = ""
+        ms = int(rec.exif.taken_at_ms or 0)
+        return (ts, ms, rec.file_name.lower())
+
     def _rebuild_disk_preview_from_cache(
         self,
         *,
@@ -3897,7 +4196,16 @@ class MainWindow(QMainWindow):
         anchor_viewport_y: int | None = None,
     ) -> None:
         """Rebuild stacks & grid in Disk Preview Mode synchronously from RAM cache (0ms, zero disk rescan)."""
-        records = self._raw_disk_records
+        records = list(self._raw_disk_records)
+        sort_key = str(self.combo_sort.currentData() or "taken_at_desc")
+        if sort_key == "taken_at_desc":
+            records.sort(key=self._photo_effective_time_key, reverse=True)
+        elif sort_key == "taken_at_asc":
+            records.sort(key=self._photo_effective_time_key, reverse=False)
+        elif sort_key == "name_asc":
+            records.sort(key=lambda r: r.file_name.lower())
+        elif sort_key == "species_taxonomy":
+            records = sort_photos_by_species_taxonomy(records, self.taxonomy, rank_maps=self._taxonomy_rank_maps)
         self._last_unfiltered_records = list(records)
         filtered = self._apply_focus_filter_to_records(records)
         total_count = max(len(filtered), self._raw_disk_total_count) if self._focus_filter == "all" else len(filtered)
@@ -4763,6 +5071,37 @@ class MainWindow(QMainWindow):
         if self.center_stack.currentIndex() in (0, 1):
             self.open_compare_dialog(from_filmstrip=(self.center_stack.currentIndex() == 1))
 
+    def _shortcut_toggle_exposure_tool(self) -> None:
+        if self._focus_in_text_editor():
+            return
+        self.toggle_exposure_tool()
+
+    def toggle_exposure_tool(self, visible: bool | None = None) -> None:
+        """Open/toggle the non-destructive Quick Exposure & Shadow Boost mini-tool in Loupe view."""
+        if self.center_stack.currentIndex() != 1:
+            if not self._get_selected_photos():
+                self._notify_toast("请先选中一张照片再开启曝光提亮")
+                return
+            self._switch_center_mode(1)
+            self.loupe_widget.toggle_exposure_tool(True if visible is None else visible)
+            return
+        self.loupe_widget.toggle_exposure_tool(visible)
+
+    def trigger_auto_exposure_boost(self) -> None:
+        """Switch to Loupe (if needed) and auto-lift dark bird subject exposure."""
+        if self.center_stack.currentIndex() != 1:
+            if not self._get_selected_photos():
+                self._notify_toast("请先选中一张照片再执行智能提亮")
+                return
+            self._switch_center_mode(1)
+        est = self.loupe_widget.trigger_auto_exposure_boost(open_panel=True)
+        self._notify_toast(f"☀ 已智能提亮暗部预览：{est.short_label()}（仅预览，不改原图）")
+
+    def reset_exposure_boost(self) -> None:
+        """Reset non-destructive Loupe preview exposure back to original."""
+        self.loupe_widget.reset_exposure_boost()
+        self._notify_toast("已恢复原图预览曝光")
+
     def _build_compare_stacks_and_indices(
         self,
         *,
@@ -5375,6 +5714,8 @@ class MainWindow(QMainWindow):
         self._adjust_grid_cell_spacing()
         if hasattr(self, "selection_dock"):
             self.selection_dock.reposition()
+        if hasattr(self, "species_scrubber"):
+            self.species_scrubber.reposition()
 
     def _sync_selection_dock(self) -> None:
         if not hasattr(self, "selection_dock"):
@@ -5565,6 +5906,27 @@ class MainWindow(QMainWindow):
         if not targets:
             QMessageBox.information(self, "未选中照片", "请先选中至少 1 张照片后再发送至外部后期软件。")
             return False
+
+        # Auto-clean any manually opened target whose source file has been deleted on a mounted drive
+        mounted_missing_all: list[PhotoRecord] = []
+        surviving_targets: list[PhotoRecord] = []
+        for p in targets:
+            if p.file_path and os.path.isfile(p.file_path):
+                surviving_targets.append(p)
+            else:
+                st = self._stack_by_primary_path.get(p.file_path)
+                m_miss, _u_miss = partition_missing_opened_records(p, stack_members=(st.members if st else [p]))
+                mounted_missing_all.extend(m_miss)
+        if mounted_missing_all:
+            res = cleanup_missing_photo_records(self.db, mounted_missing_all, thumb_dir=self.thumbnail_dir)
+            self._apply_removed_photo_paths_to_views({r.file_path for r in mounted_missing_all})
+            self._notify_toast(
+                f"🧹 原文件已不存在，已自动清理 {res.removed_db_count} 条失效图库记录",
+                duration_ms=3400,
+            )
+            targets = surviving_targets
+            if not targets:
+                return False
 
         ed = editor or get_default_external_editor(self.db)
         if ed is None:

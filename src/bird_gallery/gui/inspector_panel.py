@@ -50,6 +50,7 @@ from bird_gallery.china_regions import (
     normalize_province_name,
 )
 from bird_gallery.ebird import EBirdLocationService, suggest_short_spot_name
+from bird_gallery.exposure_boost import ExposureBoostParams
 from bird_gallery.gui.icons import get_svg_icon
 from bird_gallery.gui.map_picker import MapPickerDialog
 from bird_gallery.gui.region_selector import ChinaRegionComboLinker
@@ -153,6 +154,7 @@ class _BirdTraceInferWorker(QThread):
         *,
         crop_box_norm: tuple[float, float, float, float] | None = None,
         region: str = "china",
+        exposure_boost: ExposureBoostParams | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -162,6 +164,7 @@ class _BirdTraceInferWorker(QThread):
         self._taxonomy = taxonomy
         self._crop_box_norm = crop_box_norm
         self._region = region
+        self._exposure_boost = exposure_boost
 
     def run(self) -> None:
         try:
@@ -171,6 +174,7 @@ class _BirdTraceInferWorker(QThread):
                 crop_box_norm=self._crop_box_norm,
                 top_k=5,
                 region=self._region,
+                exposure_boost=self._exposure_boost,
             )
             self.finished_ok.emit(self._request_id, self._photo_path, result)
         except Exception as exc:
@@ -206,6 +210,9 @@ class InspectorPanel(QScrollArea):
         self._in_loupe_mode = False
         self._ai_model_installed = is_birdtrace_installed(self.catalog.db.db_path.parent)
         self._ai_crop_box_norm: tuple[float, float, float, float] | None = None
+        self._ai_exposure_boost: ExposureBoostParams | None = None
+        self._ai_exposure_sync: bool = True
+        self._ai_last_boost_label: str = ""
         self._ai_request_id = 0
         self._ai_last_photo_path: str = ""
         self._ai_last_predictions: list[BirdTracePrediction] = []
@@ -1330,6 +1337,16 @@ class InspectorPanel(QScrollArea):
             if auto_identify and self._in_loupe_mode and self._ai_model_installed:
                 self.trigger_ai_identify()
 
+    def set_ai_exposure_boost(
+        self,
+        params: ExposureBoostParams | None,
+        *,
+        sync_enabled: bool = True,
+    ) -> None:
+        """Receive active Loupe preview exposure boost so offline AI bird ID sees lifted dark subjects."""
+        self._ai_exposure_boost = params.clamped() if params is not None else None
+        self._ai_exposure_sync = bool(sync_enabled)
+
     def current_ai_region(self) -> str:
         return str(self.combo_ai_region.currentData() or "china")
 
@@ -1357,7 +1374,18 @@ class InspectorPanel(QScrollArea):
         self.btn_ai_identify.setEnabled(False)
         mode_lbl = "框选区域" if self._ai_crop_box_norm is not None else "整图"
         region_code = self.current_ai_region()
-        self.lbl_ai_status.setText(f"正在离线识别{mode_lbl}（首次加载约 1 秒）…")
+        active_boost = (
+            self._ai_exposure_boost
+            if (
+                self._ai_exposure_sync
+                and self._ai_exposure_boost is not None
+                and not self._ai_exposure_boost.is_identity
+            )
+            else None
+        )
+        self._ai_last_boost_label = active_boost.short_label() if active_boost is not None else ""
+        boost_hint = f" · 提亮({self._ai_last_boost_label})" if self._ai_last_boost_label else ""
+        self.lbl_ai_status.setText(f"正在离线识别{mode_lbl}{boost_hint}（首次加载约 1 秒）…")
 
         worker = _BirdTraceInferWorker(
             req_id,
@@ -1366,6 +1394,7 @@ class InspectorPanel(QScrollArea):
             self.catalog.taxonomy,
             crop_box_norm=self._ai_crop_box_norm,
             region=region_code,
+            exposure_boost=active_boost,
             parent=self,
         )
         worker.finished_ok.connect(self._on_ai_infer_finished)
@@ -1382,7 +1411,8 @@ class InspectorPanel(QScrollArea):
             return
 
         scope_lbl = "框选" if result.used_crop else "整图"
-        self.lbl_ai_status.setText(f"✓ {scope_lbl} · {result.region_label} · {result.elapsed_ms:.0f} ms")
+        boost_lbl = f" · 提亮({self._ai_last_boost_label})" if self._ai_last_boost_label else ""
+        self.lbl_ai_status.setText(f"✓ {scope_lbl}{boost_lbl} · {result.region_label} · {result.elapsed_ms:.0f} ms")
         if self._session_ai_saver is not None:
             self._session_ai_saver(photo_path, result, self._ai_crop_box_norm)
         self._render_ai_predictions(result.predictions)
