@@ -1083,9 +1083,7 @@ class InspectorPanel(QScrollArea):
                             pass
 
             status_badge = "" if p.photo_id is not None else " [磁盘预览·编辑即自动入库]"
-            stars_txt = f" · {'★' * p.rating}" if p.rating > 0 else ""
-            flag_txt = " · ⚑留片" if p.pick_flag > 0 else (" · ✕淘汰" if p.pick_flag < 0 else "")
-            self.lbl_selection.setText(f"已选：{p.file_name}{stars_txt}{flag_txt}{status_badge}")
+            self.lbl_selection.setText(f"已选：{p.file_name}{status_badge}")
 
             if p.has_assigned_species:
                 sp_list = [self.catalog.taxonomy.display_name_for(s) for s in p.all_species_cn]
@@ -1826,26 +1824,6 @@ class InspectorPanel(QScrollArea):
             self._apply_species(explicit_from_report=from_report_item)
 
         QTimer.singleShot(0, _apply_picked)
-
-    def _apply_rating(self, rating: int) -> None:
-        ids = self._ensure_selected_ids()
-        if not ids:
-            return
-        desc = "清除星标" if rating == 0 else f"设为 {rating}★ 星标"
-        with self.undo_manager.record(ids, desc):
-            self.catalog.db.batch_update_attributes(ids, rating=rating)
-        msg = f"✓ 已清除星标（{len(ids)} 张）" if rating == 0 else f"✓ 已设为 {rating}★ 星标（{len(ids)} 张）"
-        self._emit_photos_modified(msg, ids, "attr")
-
-    def _apply_pick_flag(self, flag: int) -> None:
-        ids = self._ensure_selected_ids()
-        if not ids:
-            return
-        label = {1: "留片", 0: "无标记", -1: "淘汰"}.get(flag, "")
-        with self.undo_manager.record(ids, f"标记为「{label}」"):
-            self.catalog.db.batch_update_attributes(ids, pick_flag=flag)
-        msg = f"✓ 已标记为「{label}」（{len(ids)} 张）"
-        self._emit_photos_modified(msg, ids, "attr")
 
     def _resolve_typed_species_input(self, text: str) -> str:
         """Resolve typed text, giving top priority to same-date checklist birds for Pinyin/shorthand."""

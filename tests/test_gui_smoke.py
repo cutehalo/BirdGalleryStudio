@@ -230,18 +230,20 @@ def test_inspector_works_on_unimported_disk_photos(tmp_path: Path) -> None:
     assert len(win.inspector.edit_date.actions()) >= 1
     assert not hasattr(win.inspector, "btn_pick_date")
     assert win.inspector.btn_reveal.isEnabled()
-    # Rating/culling card, notes card, and eBird/GPS row removed; EXIF card promoted above species card
+    # Rating/culling card, shortcuts, notes card, and eBird/GPS row removed; EXIF card promoted above species card
     assert not hasattr(win.inspector, "btn_pick")
     assert not hasattr(win.inspector, "_star_buttons")
+    assert not hasattr(win.inspector, "_apply_rating")
+    assert not hasattr(win.inspector, "_apply_pick_flag")
+    assert not hasattr(win, "_shortcut_rate")
+    assert not hasattr(win, "_shortcut_flag")
     assert not hasattr(win.inspector, "edit_notes")
     assert not hasattr(win.inspector, "lbl_gps")
     assert not hasattr(win.inspector, "btn_open_ebird_spot")
     scroll_layout = win.inspector.card_exif.parentWidget().layout()
     assert scroll_layout.indexOf(win.inspector.card_exif) < scroll_layout.indexOf(win.inspector.card_species)
 
-    # Apply rating, pick, species, location, date, and custom album!
-    win.inspector._apply_rating(5)
-    win.inspector._apply_pick_flag(1)
+    # Apply species, location, date, and custom album!
     win.inspector.edit_species.setText("普通翠鸟")
     win.inspector._apply_species()
     win.inspector.edit_location.setText("北京·玉渊潭公园东门湿地观测台")
@@ -258,8 +260,6 @@ def test_inspector_works_on_unimported_disk_photos(tmp_path: Path) -> None:
     assert len(rows) == 1
     rec = win.db.get_photo(rows[0].photo_id or -1)
     assert rec is not None
-    assert rec.rating == 5
-    assert rec.pick_flag == 1
     assert rec.effective_common_name_cn == "普通翠鸟"
     assert rec.location_name == "北京·玉渊潭公园东门湿地观测台"
     assert rec.taken_date == "2026-10-08"

@@ -582,13 +582,13 @@ class UIStyleStudioWindow(QDialog):
         cb.addLayout(row2)
         lay.addWidget(card_b)
 
-        # Card C: Tags, Stars & Flag Pills
+        # Card C: Tags & Species Pills
         card_c = QFrame()
         card_c.setObjectName("InspectorCard")
         cc = QVBoxLayout(card_c)
         cc.setContentsMargins(16, 14, 16, 14)
         cc.setSpacing(10)
-        t3 = QLabel("特征标签胶囊、星级评分与留片旗标")
+        t3 = QLabel("特征标签胶囊与鸟种徽章")
         t3.setObjectName("CardSectionTitle")
         cc.addWidget(t3)
 
@@ -605,25 +605,6 @@ class UIStyleStudioWindow(QDialog):
         tag_row.addWidget(sp_pill)
         tag_row.addStretch(1)
         cc.addLayout(tag_row)
-
-        star_row = QHBoxLayout()
-        star_row.setSpacing(6)
-        for n in range(1, 6):
-            st = QPushButton(f"★ {n}")
-            st.setObjectName("StarPill")
-            st.setCheckable(True)
-            st.setChecked(n <= 4)
-            st.setMinimumWidth(46)
-            star_row.addWidget(st)
-        star_row.addSpacing(12)
-        for lbl, obj, chk in (("✓ 留片", "FlagPickBtn", True), ("未标记", "FlagNeutralBtn", False), ("✕ 淘汰", "FlagRejectBtn", False)):
-            fb = QPushButton(lbl)
-            fb.setObjectName(obj)
-            fb.setCheckable(True)
-            fb.setChecked(chk)
-            star_row.addWidget(fb)
-        star_row.addStretch(1)
-        cc.addLayout(star_row)
         lay.addWidget(card_c)
 
         lay.addStretch(1)

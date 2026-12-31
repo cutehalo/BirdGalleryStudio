@@ -238,7 +238,7 @@ class RepositoryDialog(QDialog):
             ("taxonomy", "鸟类分类"),
             ("time", "拍摄时间"),
             ("location", "拍摄地点"),
-            ("meta", "标签与评级"),
+            ("meta", "特征标签"),
         ]
         for g_key, g_title in group_titles:
             g_lbl = QLabel(g_title)

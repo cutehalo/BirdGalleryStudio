@@ -1377,15 +1377,6 @@ class MainWindow(QMainWindow):
         sc_undo.setContext(Qt.ShortcutContext.WindowShortcut)
         sc_undo.activated.connect(self._shortcut_undo)
 
-        for rating_val in range(0, 6):
-            sc = QShortcut(QKeySequence(str(rating_val)), self)
-            sc.setContext(Qt.ShortcutContext.WindowShortcut)
-            sc.activated.connect(lambda v=rating_val: self._shortcut_rate(v))
-
-        for key, flag in (("P", 1), ("X", -1), ("U", 0)):
-            sc = QShortcut(QKeySequence(key), self)
-            sc.activated.connect(lambda f=flag: self._shortcut_flag(f))
-
         QShortcut(QKeySequence("G"), self).activated.connect(lambda: self._switch_center_mode(0))
         QShortcut(QKeySequence("E"), self).activated.connect(lambda: self._switch_center_mode(1))
         QShortcut(QKeySequence("B"), self).activated.connect(lambda: self._switch_center_mode(2))
@@ -1490,16 +1481,6 @@ class MainWindow(QMainWindow):
     def _focus_in_text_editor(self) -> bool:
         fw = self.focusWidget()
         return isinstance(fw, (QLineEdit, QComboBox))
-
-    def _shortcut_rate(self, rating: int) -> None:
-        if self._focus_in_text_editor():
-            return
-        self.inspector._apply_rating(rating)
-
-    def _shortcut_flag(self, flag: int) -> None:
-        if self._focus_in_text_editor():
-            return
-        self.inspector._apply_pick_flag(flag)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._stop_focus_batch(silent=True)
@@ -4750,18 +4731,6 @@ class MainWindow(QMainWindow):
                 act_cov.triggered.connect(lambda _c=False, s=st: self.set_burst_stack_cover(s))
                 menu.addAction(act_cov)
 
-            picked_frames = [fr for fr in st.frames if any(m.pick_flag > 0 for m in fr.members)]
-            unpicked_frames = [fr for fr in st.frames if not any(m.pick_flag > 0 for m in fr.members)]
-            if picked_frames and unpicked_frames:
-                act_keep_picked = QAction(
-                    f"✨ 仅保留已留片 ({len(picked_frames)} 张)，其余 {len(unpicked_frames)} 张移入回收站",
-                    self,
-                )
-                act_keep_picked.triggered.connect(
-                    lambda _c=False, s=st: self.cull_unpicked_in_burst_stack(s)
-                )
-                menu.addAction(act_keep_picked)
-
             act_ungroup = QAction("🔓 拆散本组连拍堆叠", self)
             act_ungroup.triggered.connect(lambda _c=False, s=st: self.ungroup_burst_stack(s))
             menu.addAction(act_ungroup)
@@ -5169,13 +5138,6 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "需要至少 2 张照片", "当前视图中不足 2 张不同照片，无法进行双图对比。")
             return
 
-        def _on_pick(st: PhotoStack, flag: int) -> None:
-            ids = self.catalog.ensure_indexed(st.members)
-            if ids:
-                action_lbl = "标记留片" if flag > 0 else "取消留片"
-                with self.undo_manager.record(ids, f"对比选片：{action_lbl}"):
-                    self.catalog.set_pick_flag(ids, flag)
-
         def _on_delete(st: PhotoStack) -> bool:
             return self._delete_photos_to_trash(st.members) > 0
 
@@ -5191,12 +5153,11 @@ class MainWindow(QMainWindow):
             initial_left_idx=left_idx,
             initial_right_idx=right_idx,
             on_delete_stack=_on_delete,
-            on_pick_stack=_on_pick,
         )
         dlg.photos_modified.connect(_mark_modified)
         dlg.exec()
         if modified:
-            self._on_photos_modified("✓ 已同步双图对比选片改动")
+            self._on_photos_modified("✓ 已同步双图对比改动")
 
     def open_footprint_report_dialog(self) -> None:
         """Open the interactive China Birding Footprint Map & Annual Big-Year Report Poster studio."""

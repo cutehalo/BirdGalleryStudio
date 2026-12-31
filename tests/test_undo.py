@@ -82,16 +82,18 @@ def test_undo_composite_actions_culling_albums_and_10_step_cap(tmp_path: Path) -
     assert win.undo_manager.count == 4
     assert len(win.catalog.list_albums()) == 1
 
-    # Step 5: Reject ('淘汰 X') the selected photo -> vanishes from active grid!
-    win.inspector._apply_pick_flag(-1)
+    # Step 5: Change shooting date -> undo restores previous date cleanly!
+    orig_date = (win.db.get_photo(shot1_id).taken_date or "")
+    win.inspector.edit_date.setText("2026-10-08")
+    win.inspector._apply_date()
     app.processEvents()
     assert win.undo_manager.count == 5
-    assert len(win.db.query_photos(FilterQuery())) == 1  # Only SHOT_2 remains in active view
+    assert win.db.get_photo(shot1_id).taken_date == "2026-10-08"
 
-    # Undo Step 5 (Reject) -> SHOT_1 immediately returns to active grid AND is re-selected!
+    # Undo Step 5 (Date edit) -> SHOT_1 immediately reverts to original date!
     assert win.trigger_undo() is True
     app.processEvents()
-    assert len(win.db.query_photos(FilterQuery())) == 2
+    assert (win.db.get_photo(shot1_id).taken_date or "") == orig_date
     assert win._get_selected_photos()[0].photo_id == shot1_id
     assert win.undo_manager.count == 4
 

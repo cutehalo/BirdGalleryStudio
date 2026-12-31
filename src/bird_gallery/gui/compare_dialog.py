@@ -463,13 +463,6 @@ class ComparePhotosDialog(QDialog):
         lbl_meta.setObjectName("SecondaryBodyLabel")
         hdr.addWidget(lbl_meta, 1)
 
-        btn_pick = QPushButton("✓ 留片")
-        btn_pick.setObjectName("SubtleActionBtn")
-        btn_pick.setCheckable(True)
-        btn_pick.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_pick.clicked.connect(lambda checked, s=side: self._toggle_pick_side(s, checked))
-        hdr.addWidget(btn_pick)
-
         btn_del = QPushButton("🗑 删除")
         btn_del.setObjectName("SubtleActionBtn")
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -505,12 +498,10 @@ class ComparePhotosDialog(QDialog):
         if side == "left":
             self.left_canvas = canvas
             self.lbl_left_meta = lbl_meta
-            self.btn_left_pick = btn_pick
             self.btn_left_del = btn_del
         else:
             self.right_canvas = canvas
             self.lbl_right_meta = lbl_meta
-            self.btn_right_pick = btn_pick
             self.btn_right_del = btn_del
 
         return frame
@@ -550,20 +541,16 @@ class ComparePhotosDialog(QDialog):
     def _load_side(self, side: str, *, preserve_view: bool = False) -> None:
         canvas = self.left_canvas if side == "left" else self.right_canvas
         lbl_meta = self.lbl_left_meta if side == "left" else self.lbl_right_meta
-        btn_pick = self.btn_left_pick if side == "left" else self.btn_right_pick
         btn_del = self.btn_left_del if side == "left" else self.btn_right_del
 
         stack = self._stack_for_side(side)
         if stack is None:
             canvas.clear_image()
             lbl_meta.setText("暂无照片")
-            btn_pick.setEnabled(False)
             btn_del.setEnabled(False)
             return
 
-        btn_pick.setEnabled(True)
         btn_del.setEnabled(True)
-        btn_pick.setChecked(stack.primary.pick_flag > 0)
         lbl_meta.setText(self._format_stack_meta(stack))
 
         path_str = stack.primary.file_path
@@ -708,17 +695,6 @@ class ComparePhotosDialog(QDialog):
         self._right_idx = nxt
         self._load_side("right", preserve_view=True)
         self._refresh_burst_labels()
-
-    def _toggle_pick_side(self, side: str, checked: bool) -> None:
-        stack = self._stack_for_side(side)
-        if stack is None:
-            return
-        flag = 1 if checked else 0
-        for m in stack.members:
-            m.pick_flag = flag
-        if self._on_pick_stack is not None:
-            self._on_pick_stack(stack, flag)
-            self.photos_modified.emit()
 
     def _release_handles(self) -> None:
         for side in ("left", "right"):

@@ -215,9 +215,9 @@ def test_compare_photos_dialog_synced_zoom_step_swap_and_delete(tmp_path: Path) 
     assert dlg._stack_for_side("left").primary.file_name == "shot_3.jpg"
     assert dlg._stack_for_side("right").primary.file_name == "shot_1.jpg"
 
-    # Toggle pick flag on left side
-    dlg.btn_left_pick.click()
-    assert picked_events == [("shot_3.jpg", 1)]
+    # Pick-flag buttons removed from compare studio
+    assert not hasattr(dlg, "btn_left_pick")
+    assert not hasattr(dlg, "btn_right_pick")
 
     # Delete right side -> invokes callback and shrinks burst to 2
     dlg._delete_side("right")

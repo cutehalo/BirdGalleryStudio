@@ -3346,8 +3346,6 @@ def render_photo_card_from_qimage(
     if scaled_qimg is not None and not scaled_qimg.isNull():
         painter.save()
         painter.setClipPath(card_path)
-        if pick_flag < 0:
-            painter.setOpacity(0.38)
         if crop_fill:
             draw_img = scaled_qimg.scaled(
                 avail_w,
@@ -3449,33 +3447,9 @@ def render_photo_card_from_qimage(
         painter.setPen(QPen(rim_col, 1.0))
         painter.drawPath(card_path)
 
-    # Top-left: Pick / Reject flag + optional session Focus Detection verdict pill
+    # Top-left: Optional session Focus Detection verdict & edited derivative pills
     top_pad_y = int(top_inset) + 5
     top_left_y = top_pad_y
-    if pick_flag > 0:
-        _draw_frosted_pill(
-            painter,
-            7,
-            top_left_y,
-            "留片",
-            bg=QColor(12, 42, 33, 222),
-            fg=QColor("#6EE7B7"),
-            border=QColor(16, 185, 129, 150),
-            dot_color=QColor("#10B981"),
-        )
-        top_left_y += pill_h + 3
-    elif pick_flag < 0:
-        _draw_frosted_pill(
-            painter,
-            7,
-            top_left_y,
-            "淘汰",
-            bg=QColor(52, 18, 28, 222),
-            fg=QColor("#FDA4AF"),
-            border=QColor(244, 63, 94, 150),
-            dot_color=QColor("#F43F5E"),
-        )
-        top_left_y += pill_h + 3
 
     if focus_badge:
         if focus_verdict == "sharp":
@@ -3530,7 +3504,7 @@ def render_photo_card_from_qimage(
             dot_color=QColor("#38BDF8"),
         )
 
-    # Top-right: Burst stack count/index, Star rating & RAW/JPG+RAW badge
+    # Top-right: Burst stack count/index & RAW/JPG+RAW badge
     top_right_y = top_pad_y
     if burst_badge:
         bb_w = metrics.horizontalAdvance(burst_badge) + 12
@@ -3554,20 +3528,6 @@ def render_photo_card_from_qimage(
                 fg=QColor("#BAE6FD"),
                 border=QColor(56, 189, 248, 165),
             )
-        top_right_y += pill_h + 3
-
-    if rating > 0:
-        stars = "★" * rating
-        stars_w = metrics.horizontalAdvance(stars) + 12
-        _draw_frosted_pill(
-            painter,
-            max(7, box_size - stars_w - 7),
-            top_right_y,
-            stars,
-            bg=QColor(17, 21, 30, 218),
-            fg=QColor("#FBBF24"),
-            border=QColor(251, 191, 36, 95),
-        )
         top_right_y += pill_h + 3
 
     if pair_badge:

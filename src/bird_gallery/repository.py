@@ -57,7 +57,6 @@ REPO_TOKENS: tuple[RepoTokenSpec, ...] = (
     RepoTokenSpec("city", "地市", "朝阳区", "location"),
     RepoTokenSpec("location", "观鸟点", "奥森北园", "location"),
     RepoTokenSpec("primary_tag", "特征标签", "飞版", "meta"),
-    RepoTokenSpec("rating", "星级", "5星", "meta"),
 )
 
 REPO_TOKEN_MAP: dict[str, RepoTokenSpec] = {t.key: t for t in REPO_TOKENS}
