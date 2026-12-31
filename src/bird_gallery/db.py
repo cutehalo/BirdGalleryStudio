@@ -1159,7 +1159,7 @@ class GalleryDatabase:
             ") END"
         )
         sort_map = {
-            "taken_at_desc": f"{eff_ts_sql} DESC, COALESCE(taken_at_ms, 0) DESC, file_name DESC, id DESC",
+            "taken_at_desc": f"{eff_ts_sql} DESC, COALESCE(taken_at_ms, 0) DESC, file_name ASC, id ASC",
             "taken_at_asc": f"{eff_ts_sql} ASC, COALESCE(taken_at_ms, 0) ASC, file_name ASC, id ASC",
             "name_asc": "file_name ASC, id ASC",
             "species_taxonomy": (

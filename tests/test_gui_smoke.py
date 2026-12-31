@@ -155,7 +155,7 @@ def test_gui_main_window_workflow(tmp_path: Path) -> None:
     assert not hasattr(win, "combo_min_rating")
     assert not hasattr(win, "btn_archive_import")
     sort_labels = [win.combo_sort.itemText(i) for i in range(win.combo_sort.count())]
-    assert sort_labels == ["最新拍摄", "最早拍摄", "文件名"]
+    assert sort_labels == ["最新拍摄", "最早拍摄", "文件名", "鸟种分类 (目·科)"]
     # Verify removed sidebar sections ('留片精选', '三星及以上', '已导入目录') are absent
     tree_texts: list[str] = []
     for i in range(win.navigator.tree.topLevelItemCount()):
