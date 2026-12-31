@@ -149,7 +149,7 @@ def _decode_and_clip_cover_qimage(
 
 
 class _DecodeSignalBridge(QObject):
-    decoded = Signal(int, object, float, QImage)
+    decoded = Signal(int, object, float, QImage, bool)
 
 
 class _CoverDecodeTask(QRunnable):
@@ -184,8 +184,8 @@ class _CoverDecodeTask(QRunnable):
         if loader._shutdown or self._gen != loader._generation:
             return
         if not loader.is_key_still_needed(self._key):
-            # Skipped because user scrolled far past this row; release inflight marker via empty emit
-            loader._bridge.decoded.emit(self._gen, self._key, self._dpr, QImage())
+            # Skipped because user scrolled far past this row; release inflight marker via culled emit
+            loader._bridge.decoded.emit(self._gen, self._key, self._dpr, QImage(), True)
             return
         img = _decode_and_clip_cover_qimage(
             self._cover_path,
@@ -196,7 +196,7 @@ class _CoverDecodeTask(QRunnable):
         )
         if loader._shutdown:
             return
-        loader._bridge.decoded.emit(self._gen, self._key, self._dpr, img)
+        loader._bridge.decoded.emit(self._gen, self._key, self._dpr, img, False)
 
 
 class AsyncSpeciesCoverLoader(QObject):
@@ -317,7 +317,7 @@ class AsyncSpeciesCoverLoader(QObject):
                 self._flush_repaints()
             app.processEvents()
 
-    def _on_decoded(self, gen: int, key: tuple, dpr: float, qimg: QImage) -> None:
+    def _on_decoded(self, gen: int, key: tuple, dpr: float, qimg: QImage, was_culled: bool = False) -> None:
         if self._shutdown:
             return
         rows = self._inflight.pop(key, None)
@@ -337,8 +337,8 @@ class AsyncSpeciesCoverLoader(QObject):
                 if not self._repaint_timer.isActive():
                     self._repaint_timer.start()
         else:
-            # Mark failed only when the file itself could not be decoded (not culled by viewport skip)
-            if gen == self._generation and rows and self._visible_row_range is None:
+            # Mark failed whenever an actual decode (not a viewport cull) returned null, stopping retry loops
+            if gen == self._generation and not was_culled:
                 self._failed.add(key)
 
     def _flush_repaints(self) -> None:

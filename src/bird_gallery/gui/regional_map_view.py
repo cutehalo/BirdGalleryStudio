@@ -841,8 +841,20 @@ class RegionalBirdStatsView(QWidget):
         for y in self._stats.available_years:
             self.combo_year.addItem(f"{y} 年", y)
         idx = self.combo_year.findData(prev_yr)
-        self.combo_year.setCurrentIndex(idx if idx >= 0 else 0)
-        self._updating_ui = False
+        if idx >= 0:
+            self.combo_year.setCurrentIndex(idx)
+            self._updating_ui = False
+        else:
+            self.combo_year.setCurrentIndex(0)
+            self._updating_ui = False
+            if self._year_filter is not None:
+                self._year_filter = None
+                self._stats = build_regional_bird_stats(
+                    self.catalog.db,
+                    self.catalog.taxonomy,
+                    year=None,
+                    source_mode=self._source_mode,
+                )
 
         self._render_current_level()
 

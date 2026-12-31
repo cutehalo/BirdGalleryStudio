@@ -1885,7 +1885,6 @@ QPushButton {{
     border: 1px solid {tok.border_control};
     border-radius: {tok.radius_btn}px;
     padding: {btn_pad};
-    min-width: 0px;
     font-weight: 500;
 }}
 
@@ -2050,7 +2049,7 @@ QPushButton#CompactActionBtn:pressed {{
     color: {tok.text_primary};
 }}
 
-QPushButton#CompactIconBtn {{
+QPushButton#CompactIconBtn, QPushButton#HeaderIconBtn {{
     background-color: {tok.control_bg};
     border: 1px solid {tok.border_control};
     color: {tok.text_primary};
@@ -2060,15 +2059,26 @@ QPushButton#CompactIconBtn {{
     font-weight: 600;
 }}
 
-QPushButton#CompactIconBtn:hover {{
+QPushButton#CompactIconBtn:hover, QPushButton#HeaderIconBtn:hover {{
     background-color: {tok.control_hover_bg};
     border-color: {tok.border_strong};
     color: {tok.text_primary};
 }}
 
-QPushButton#CompactIconBtn:pressed {{
+QPushButton#CompactIconBtn:pressed, QPushButton#HeaderIconBtn:pressed {{
     background-color: {tok.control_pressed_bg};
     color: {tok.text_primary};
+}}
+
+QPushButton#CompactIconBtn:checked, QPushButton#HeaderIconBtn:checked {{
+    background-color: {tok.primary_container};
+    border: 1px solid {tok.primary_border};
+    color: {tok.on_primary_container};
+}}
+
+QWidget#LoupeTopBar QPushButton#SubtleActionBtn,
+QWidget#LoupeTopBar QPushButton#SubHeaderToggleBtn {{
+    padding: 3px 7px;
 }}
 
 QPushButton#PlusSpeciesBtn {{

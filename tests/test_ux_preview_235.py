@@ -86,6 +86,9 @@ def test_ux_preview_command_palette_floating_dock_and_hero_morph(tmp_path: Path)
         assert win.selection_dock._target_visible is True
         assert "2" in win.selection_dock.lbl_count.text()
         assert win.selection_dock.btn_compare.property("highlighted") is True
+        assert not win.selection_dock.btn_clear.icon().isNull()
+        assert win.selection_dock.btn_clear.width() >= 24
+        assert win.selection_dock.btn_clear.height() >= 24
 
         # Selecting 3 photos keeps dock open and turns off pair-only compare highlight
         win.grid_list.select_rows_batch([0, 1, 2], clear_first=True)

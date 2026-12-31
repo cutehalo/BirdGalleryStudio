@@ -14,6 +14,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from bird_gallery.gui.icons import get_svg_icon
+from bird_gallery.gui.motion import sync_timer_to_screen
 from bird_gallery.gui.theme import get_active_theme
 
 
@@ -29,7 +30,7 @@ class SelectionFloatingDock(QFrame):
 
     SHADOW_PAD = 10
     BOTTOM_MARGIN = 16
-    ANIM_DURATION_MS = 115
+    ANIM_DURATION_MS = 155
     TRAVEL_PX = 16.0
 
     def __init__(self, parent: QWidget) -> None:
@@ -47,13 +48,14 @@ class SelectionFloatingDock(QFrame):
         self._anim_progress = 0.0  # 0.0 = hidden, 1.0 = fully visible
         self._anim_start = 0.0
         self._anim_end = 0.0
+        self._first_tick_pending = False
         self._bg_cache_key: tuple | None = None
         self._bg_cache_pm: QPixmap | None = None
 
         self._clock = QElapsedTimer()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(16)
+        self._timer.setInterval(12)
         self._timer.timeout.connect(self._tick_motion)
 
         self._build_ui()
@@ -105,9 +107,10 @@ class SelectionFloatingDock(QFrame):
         self.btn_delete.clicked.connect(self.delete_requested.emit)
         outer.addWidget(self.btn_delete)
 
-        self.btn_clear = QPushButton("×")
+        self.btn_clear = QPushButton("")
         self.btn_clear.setObjectName("DockCloseBtn")
         self.btn_clear.setFixedSize(26, 26)
+        self.btn_clear.setIconSize(QSize(13, 13))
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.setToolTip("取消多选")
         self.btn_clear.clicked.connect(self.clear_selection_requested.emit)
@@ -137,6 +140,7 @@ class SelectionFloatingDock(QFrame):
         self.btn_compare.setIcon(get_svg_icon("compare", color=fg, size=14))
         self.btn_repo.setIcon(get_svg_icon("folder", color=fg, size=14))
         self.btn_delete.setIcon(get_svg_icon("trash", color="#EF4444", size=14))
+        self.btn_clear.setIcon(get_svg_icon("close", color=tok.text_secondary, size=13))
 
         self.setStyleSheet(
             f"""
@@ -180,6 +184,10 @@ class SelectionFloatingDock(QFrame):
                 border: 1px solid transparent;
                 border-radius: 9px;
                 padding: 0px;
+                min-width: 30px;
+                max-width: 30px;
+                min-height: 28px;
+                max-height: 28px;
             }}
             QPushButton#DockDangerBtn:hover {{
                 background-color: rgba(239, 68, 68, 0.16);
@@ -187,14 +195,19 @@ class SelectionFloatingDock(QFrame):
             }}
             QPushButton#DockCloseBtn {{
                 background-color: transparent;
-                color: {tok.text_muted};
-                border: none;
+                color: {tok.text_secondary};
+                border: 1px solid transparent;
                 border-radius: 13px;
-                font-size: 15px;
-                font-weight: 600;
+                padding: 0px;
+                margin: 0px;
+                min-width: 26px;
+                max-width: 26px;
+                min-height: 26px;
+                max-height: 26px;
             }}
             QPushButton#DockCloseBtn:hover {{
                 background-color: {tok.control_hover_bg};
+                border-color: {tok.border_subtle};
                 color: {tok.text_primary};
             }}
             """
@@ -207,7 +220,8 @@ class SelectionFloatingDock(QFrame):
         """Update selected count and glide the dock in/out cleanly with minimal layout work."""
         new_count = max(0, int(count))
         should_show = visible_context and new_count >= 2
-        if new_count != self._selected_count:
+        count_changed = new_count != self._selected_count
+        if count_changed:
             self._selected_count = new_count
             self.lbl_count.setText(f"已选 {new_count} 张")
 
@@ -223,6 +237,9 @@ class SelectionFloatingDock(QFrame):
 
         if should_show:
             if self._target_visible and self.isVisible():
+                if count_changed:
+                    self.adjustSize()
+                    self.reposition()
                 return
             self._target_visible = True
             self.reposition()
@@ -243,6 +260,8 @@ class SelectionFloatingDock(QFrame):
     def _start_glide(self, *, target: float) -> None:
         self._anim_start = self._anim_progress
         self._anim_end = target
+        self._first_tick_pending = True
+        sync_timer_to_screen(self._timer, self)
         self._clock.start()
         self._apply_current_glide_pos()
         if not self._timer.isActive():
@@ -281,8 +300,14 @@ class SelectionFloatingDock(QFrame):
             self.move(self._anchor_x, new_y)
 
     def _tick_motion(self) -> None:
-        t = min(1.0, self._clock.elapsed() / float(self.ANIM_DURATION_MS))
-        eased = 1.0 - (1.0 - t) ** 3
+        elapsed_ms = self._clock.nsecsElapsed() * 1e-6
+        if self._first_tick_pending:
+            self._first_tick_pending = False
+            if elapsed_ms > 32.0:
+                elapsed_ms = float(self._timer.interval())
+                self._clock.start()
+        t = min(1.0, elapsed_ms / float(self.ANIM_DURATION_MS))
+        eased = 1.0 - (1.0 - t) ** 4
         self._anim_progress = self._anim_start + (self._anim_end - self._anim_start) * eased
         self._apply_current_glide_pos()
         if t >= 1.0:

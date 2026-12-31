@@ -1002,17 +1002,16 @@ class ChecklistManagerDialog(QDialog):
             self.checklists_changed.emit()
             return
 
-        direct = self.svc.parse_birdreport_text(raw)
         draft = self.svc.parse_birdreport_text(
             raw,
             default_date=cur_date,
             default_location=cur_loc,
         )
-        draft.obs_date = direct.obs_date or cur_date or draft.obs_date
-        draft.location_name = direct.location_name or cur_loc or draft.location_name
+        # Honor user-edited Date / Location fields first; fall back to text-parsed values only when blank
+        draft.obs_date = cur_date or draft.obs_date
+        draft.location_name = cur_loc or draft.location_name
         if (
-            not direct.location_name
-            and self._selected_paste_loc_meta is not None
+            self._selected_paste_loc_meta is not None
             and cur_loc == str(self._selected_paste_loc_meta.get("name") or "")
         ):
             if self._selected_paste_loc_meta.get("ebird_loc_id"):
@@ -1104,3 +1103,11 @@ class ChecklistManagerDialog(QDialog):
         self.btn_sync_eb_cl.setEnabled(True)
         self.lbl_eb_sync_status.setText("")
         QMessageBox.warning(self, "eBird 同步失败", err)
+
+    def done(self, result: int) -> None:
+        self._tracker.shutdown(800)
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._tracker.shutdown(800)
+        super().closeEvent(event)

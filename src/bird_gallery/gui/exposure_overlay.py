@@ -56,7 +56,7 @@ class ExposureBoostOverlay(QFrame):
     keep_across_photos_toggled = Signal(bool)
     closed_requested = Signal()
 
-    _PANEL_WIDTH = 292
+    _PANEL_WIDTH = 312
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -124,7 +124,7 @@ class ExposureBoostOverlay(QFrame):
         self.btn_preset_auto.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_preset_auto.setToolTip("自动分析当前主体（如有框选则优先分析框内暗部）并匹配最佳提亮参数")
         self.btn_preset_auto.clicked.connect(self.auto_boost_requested.emit)
-        presets_row.addWidget(self.btn_preset_auto, 2)
+        presets_row.addWidget(self.btn_preset_auto, 3)
 
         self.btn_preset_15 = QPushButton("+1.5")
         self.btn_preset_30 = QPushButton("+3.0")
@@ -138,7 +138,7 @@ class ExposureBoostOverlay(QFrame):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(tip)
             btn.clicked.connect(lambda _c=False, e=ev, s=sh: self.set_params(ExposureBoostParams(e, s), emit=True))
-            presets_row.addWidget(btn, 1 if btn is not self.btn_preset_backlit else 2)
+            presets_row.addWidget(btn, 2 if btn is not self.btn_preset_backlit else 3)
         root.addLayout(presets_row)
 
         # ---- Slider 1: Exposure EV (-2.0 .. +4.0) ----
@@ -236,6 +236,11 @@ class ExposureBoostOverlay(QFrame):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         event.accept()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        # Always release original-compare bypass if the panel is hidden while holding the button
+        self.compare_toggled.emit(False)
+        super().hideEvent(event)
 
     def set_ai_available(self, available: bool) -> None:
         self._ai_available = bool(available)
@@ -393,7 +398,7 @@ class ExposureBoostOverlay(QFrame):
                 background-color: {pill_bg};
                 border: 1px solid {panel_border};
                 border-radius: 8px;
-                padding: 4px 6px;
+                padding: 4px 4px;
                 font-size: 11px;
                 font-weight: 600;
             }}

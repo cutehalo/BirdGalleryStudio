@@ -409,10 +409,12 @@ class LocationManagerDialog(QDialog):
         self._run_hotspot_search()
 
     def closeEvent(self, event) -> None:
+        self._tracker.shutdown(800)
         self.preview_map.shutdown()
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
+        self._tracker.shutdown(800)
         self.preview_map.shutdown()
         super().done(result)
 
@@ -748,18 +750,28 @@ class LocationManagerDialog(QDialog):
         raw_lid = self.edit_fav_ebird_id.text().strip()
         lid = extract_ebird_loc_id(raw_lid) or (raw_lid if raw_lid else None)
 
-        self.svc.db.upsert_favorite_location(
-            name,
-            fav_id=self._editing_fav_id,
-            province=prov,
-            city=city,
-            region=format_province_city(prov, city),
-            ebird_loc_id=lid,
-            ebird_loc_name=name if lid else "",
-            lat=lat,
-            lng=lng,
-            notes=self.edit_fav_notes.text(),
-        )
+        import sqlite3
+
+        try:
+            self.svc.db.upsert_favorite_location(
+                name,
+                fav_id=self._editing_fav_id,
+                province=prov,
+                city=city,
+                region=format_province_city(prov, city),
+                ebird_loc_id=lid,
+                ebird_loc_name=name if lid else "",
+                lat=lat,
+                lng=lng,
+                notes=self.edit_fav_notes.text(),
+            )
+        except sqlite3.IntegrityError:
+            QMessageBox.warning(
+                self,
+                "观鸟点名称已存在",
+                f"常用列表中已存在名为「{name}」的观鸟点，请更换名称，或选中两个条目右键合并。",
+            )
+            return
         self._clear_fav_form()
         self._refresh_favorites_table()
         self.favorites_changed.emit()
@@ -768,7 +780,9 @@ class LocationManagerDialog(QDialog):
         rows = self._selected_spot_rows()
         if not rows:
             return
-        sp = self._known_spots[rows[0]]
+        sp = self._spot_for_row(rows[0])
+        if sp is None:
+            return
         fav_id = sp.get("fav_id")
         if fav_id is None:
             QMessageBox.information(self, "提示", "该条目来自照片或观鸟记录，尚未保存为常用观鸟点；如需清理重复名称，可多选后右键合并。")
@@ -785,7 +799,9 @@ class LocationManagerDialog(QDialog):
         if not rows:
             QMessageBox.information(self, "提示", "请先在左侧表格点选一个观鸟点。")
             return
-        sp = self._known_spots[rows[0]]
+        sp = self._spot_for_row(rows[0])
+        if sp is None:
+            return
         self.apply_location_requested.emit(
             str(sp.get("name") or ""),
             str(sp.get("ebird_loc_id") or ""),
@@ -856,7 +872,9 @@ class LocationManagerDialog(QDialog):
         ebird_reg_code = PROVINCE_TO_EBIRD_CODE.get(prov_filter, "")
 
         try:
-            spots = self.svc.search_cached_hotspots(kw, region_filter=ebird_reg_code, limit=200)
+            spots = self.svc.search_cached_hotspots(
+                kw, region_filter=ebird_reg_code, limit=200, allow_network=False
+            )
             if city_filter:
                 spots = [s for s in spots if s.city_name == city_filter or city_filter.rstrip("市区县州盟") in (s.city_name or "")]
             spots = spots[:80]

@@ -80,11 +80,20 @@ def normalize_date_str(raw: str) -> str:
         except ValueError:
             pass
 
-    # US / International formats found in MyEBirdData.csv
-    head = s.split()[0].strip()
-    for fmt in ("%m/%d/%Y", "%d/%m/%Y", "%Y%m%d", "%d-%b-%Y", "%d %b %Y"):
+    # US / International formats found in MyEBirdData.csv (also tolerate trailing time tokens)
+    tokens = s.split()
+    head = tokens[0].strip() if tokens else s
+    first3 = " ".join(tokens[:3]).strip() if len(tokens) >= 3 else s[:20].strip()
+    for fmt, cand in (
+        ("%m/%d/%Y", head),
+        ("%d/%m/%Y", head),
+        ("%Y%m%d", head),
+        ("%d-%b-%Y", head),
+        ("%d %b %Y", first3),
+        ("%d %B %Y", first3),
+    ):
         try:
-            dt = datetime.strptime(head if "%" not in fmt or " " not in fmt else s[:20].strip(), fmt)
+            dt = datetime.strptime(cand, fmt)
             return dt.strftime("%Y-%m-%d")
         except ValueError:
             continue
@@ -179,7 +188,13 @@ class PersonalChecklistService:
         ebird_service: EBirdLocationService | None = None,
     ) -> None:
         self.db = db
-        self.taxonomy = taxonomy or TaxonomyMapper()
+        if taxonomy is not None:
+            self.taxonomy = taxonomy
+        else:
+            from bird_gallery.taxonomy import TAXONOMY_STANDARD_AVILIST, TAXONOMY_STANDARD_SETTING_KEY
+
+            saved_std = db.get_setting(TAXONOMY_STANDARD_SETTING_KEY, TAXONOMY_STANDARD_AVILIST) or TAXONOMY_STANDARD_AVILIST
+            self.taxonomy = TaxonomyMapper(display_standard=saved_std)
         self.ebird_svc = ebird_service or EBirdLocationService(db)
 
         self._ebird_to_sci: dict[str, str] = {}
@@ -287,6 +302,15 @@ class PersonalChecklistService:
             if len(cn) >= 2 and cn not in seen_cn:
                 seen_cn.add(cn)
                 self._cn_name_by_first_char[cn[0]].append((cn, entry))
+
+        # Include all bidirectional Zheng 4th <-> AviList Chinese name aliases (e.g. 金鸻, 日本鹰鸮, 东方寿带)
+        for alias_cn, active_key in getattr(self.taxonomy, "_alias_cn_to_active", {}).items():
+            acn = str(alias_cn or "").strip()
+            if len(acn) >= 2 and acn not in seen_cn:
+                taxon = self.taxonomy._by_scientific.get(active_key)
+                if taxon is not None:
+                    seen_cn.add(acn)
+                    self._cn_name_by_first_char[acn[0]].append((acn, taxon))
 
         for alias_cn, sci in {**self._alias_to_sci, **BIRDREPORT_SYNONYM_TO_SCI}.items():
             if len(alias_cn) >= 2 and re.search(r"[\u3400-\u9fff]", alias_cn) and alias_cn not in seen_cn:

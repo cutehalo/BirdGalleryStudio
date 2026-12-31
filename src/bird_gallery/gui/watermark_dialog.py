@@ -73,15 +73,18 @@ class _BatchWatermarkWorker(QThread):
         self._cancelled = True
 
     def run(self) -> None:
-        exported, errors = batch_export_watermarked_photos(
-            self.photos,
-            self.output_dir,
-            self.options,
-            taxonomy=self.taxonomy,
-            on_progress=lambda cur, tot, msg: self.progress_changed.emit(cur, tot, msg),
-            should_cancel=lambda: self._cancelled,
-        )
-        self.finished_export.emit([str(p) for p in exported], errors)
+        try:
+            exported, errors = batch_export_watermarked_photos(
+                self.photos,
+                self.output_dir,
+                self.options,
+                taxonomy=self.taxonomy,
+                on_progress=lambda cur, tot, msg: self.progress_changed.emit(cur, tot, msg),
+                should_cancel=lambda: self._cancelled,
+            )
+            self.finished_export.emit([str(p) for p in exported], errors)
+        except Exception as exc:
+            self.finished_export.emit([], [(str(self.output_dir), str(exc))])
 
 
 class WatermarkStudioDialog(QDialog):
@@ -632,9 +635,18 @@ class WatermarkStudioDialog(QDialog):
         if box.clickedButton() == btn_open:
             QDesktopServices.openUrl(QUrl.fromLocalFile(out_dir))
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _teardown(self) -> None:
         self._save_preferences()
         if self._batch_worker is not None and self._batch_worker.isRunning():
+            self._batch_worker.blockSignals(True)
             self._batch_worker.cancel()
             self._batch_worker.wait(3000)
+        self._batch_worker = None
+
+    def done(self, result: int) -> None:
+        self._teardown()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._teardown()
         super().closeEvent(event)

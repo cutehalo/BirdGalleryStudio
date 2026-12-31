@@ -1061,15 +1061,21 @@ class SettingsDialog(QDialog):
         )
 
     def _handle_ext_auto_sync_toggled(self, checked: bool) -> None:
-        _sync_toggle_button_label(self.btn_ext_auto_sync, checked)
         if self._db is not None:
             self._db.set_setting(AUTO_SYNC_EDITED_SETTING_KEY, "1" if checked else "0")
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _stop_workers(self) -> None:
         if self._manual_update_worker is not None and self._manual_update_worker.isRunning():
             self._manual_update_worker.cancel()
             self._manual_update_worker.wait(1500)
         if self._ai_download_worker is not None and self._ai_download_worker.isRunning():
             self._ai_download_worker.cancel()
             self._ai_download_worker.wait(1500)
+
+    def done(self, result: int) -> None:
+        self._stop_workers()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._stop_workers()
         super().closeEvent(event)

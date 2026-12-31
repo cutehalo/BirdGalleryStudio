@@ -387,8 +387,16 @@ class UpdateAvailableDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(saved_path.parent)))
         self.accept()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _stop_download_worker(self) -> None:
         if self._download_worker is not None and self._download_worker.isRunning():
+            self._download_worker.blockSignals(True)
             self._download_worker.cancel()
             self._download_worker.wait(3000)
+
+    def done(self, result: int) -> None:
+        self._stop_download_worker()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._stop_download_worker()
         super().closeEvent(event)

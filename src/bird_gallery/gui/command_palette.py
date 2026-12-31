@@ -907,7 +907,13 @@ class CommandPaletteDialog(QDialog):
 def build_command_palette_entries(win) -> tuple[list[CommandPaletteEntry], Callable[[str], list[CommandPaletteEntry]]]:
     """Assemble live actions, photographed species, spots, albums, and theme commands from MainWindow."""
     entries: list[CommandPaletteEntry] = []
-    selected = win._get_selected_photos() if win.center_stack.currentIndex() == 0 else win._get_filmstrip_selected_photos()
+    cur_mode = win.center_stack.currentIndex()
+    if cur_mode == 0:
+        selected = win._get_selected_photos()
+    elif cur_mode == 1:
+        selected = win._get_filmstrip_selected_photos()
+    else:
+        selected = []
     sel_count = len(selected)
 
     def _add_action(
@@ -1258,11 +1264,13 @@ def build_command_palette_entries(win) -> tuple[list[CommandPaletteEntry], Calla
 
     # 3. Photographed Species in Gallery (with direct jump + Shift+Enter quick assign!)
     def _assign_species_to_selected(sp_cn: str) -> None:
-        cur_sel = (
-            win._get_selected_photos()
-            if win.center_stack.currentIndex() == 0
-            else win._get_filmstrip_selected_photos()
-        )
+        cur_m = win.center_stack.currentIndex()
+        if cur_m == 0:
+            cur_sel = win._get_selected_photos()
+        elif cur_m == 1:
+            cur_sel = win._get_filmstrip_selected_photos()
+        else:
+            cur_sel = []
         ids = win.catalog.ensure_indexed(cur_sel)
         if not ids:
             win._notify_toast("请先在网格或胶片栏中选中至少 1 张照片")
@@ -1329,7 +1337,7 @@ def build_command_palette_entries(win) -> tuple[list[CommandPaletteEntry], Calla
                 search_tokens=f"{_pinyin_tokens(loc_label)} dian spot location",
                 priority=min(48, 20 + cnt),
                 action=lambda lk=loc_key, lb=loc_label: win._on_nav_filter_selected(
-                    FilterQuery(location_name=lk), f"观鸟点：{lb}"
+                    FilterQuery(location_key=lk), f"观鸟点：{lb}"
                 ),
             )
         )

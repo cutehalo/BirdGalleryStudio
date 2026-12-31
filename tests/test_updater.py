@@ -192,7 +192,8 @@ def test_download_staging_and_windows_updater_script(tmp_path: Path) -> None:
     assert "find /I" not in script_text
     assert "find /i" not in script_text
     assert "timeout " not in script_text.lower()
-    assert "EnableDelayedExpansion" in script_text
+    assert "if %TRIES% GEQ 45 goto end_fail" in script_text
+    assert "EnableDelayedExpansion" not in script_text
     assert '_MEIPASS2=' in script_text
 
     # On Windows, actually execute a non-relaunch updater script (including Chinese path)

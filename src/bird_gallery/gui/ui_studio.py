@@ -974,10 +974,13 @@ class UIStyleStudioWindow(QDialog):
             return
         self._profile = self._collect_profile_from_controls()
         self._syncing_controls = True
+        # Temporarily disable button-group exclusivity so Qt allows unchecking the active preset
+        self._preset_group.setExclusive(False)
         if self.btn_preset_liquid_glass is not None:
             self.btn_preset_liquid_glass.setChecked(False)
         self.btn_preset_softo.setChecked(False)
         self.btn_preset_classic.setChecked(False)
+        self._preset_group.setExclusive(True)
         self._syncing_controls = False
         self._apply_live_preview()
 
@@ -1035,6 +1038,9 @@ class UIStyleStudioWindow(QDialog):
         self._profile = CLASSIC_STYLE_PROFILE
         self._load_profile_into_controls(self._profile)
         reset_ui_style_profile(data_dir=self._target_dir)
+        self._orig_skin = self._preview_skin
+        self._orig_mode = self._preview_mode
+        self._orig_profile = self._profile
         self._applied_to_app = True
         self._apply_live_preview()
         if self._on_applied is not None:
@@ -1044,6 +1050,9 @@ class UIStyleStudioWindow(QDialog):
 
     def _on_apply_to_app(self) -> None:
         saved_path = save_ui_style_profile(self._profile, data_dir=self._target_dir)
+        self._orig_skin = self._preview_skin
+        self._orig_mode = self._preview_mode
+        self._orig_profile = self._profile
         self._applied_to_app = True
         self._apply_live_preview()
         if self._on_applied is not None:
@@ -1057,8 +1066,8 @@ class UIStyleStudioWindow(QDialog):
         )
 
     def reject(self) -> None:
-        # Restore main app's previous theme if embedded dialog was closed without applying
-        if self.parent() is not None and not self._applied_to_app:
+        # Always restore main app to the last saved/applied snapshot if dialog is closed without saving latest tweaks
+        if self.parent() is not None:
             apply_theme_to_app(
                 QApplication.instance(),
                 skin=self._orig_skin,

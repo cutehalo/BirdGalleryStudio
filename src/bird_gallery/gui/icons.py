@@ -164,6 +164,7 @@ _ICON_PATHS: dict[str, str] = {
     "chevron_down": '<polyline points="6 9 12 15 18 9"/>',
     "chevron_right": '<polyline points="9 6 15 12 9 18"/>',
     "check": '<polyline points="5 12.5 9.5 17 19 7.5"/>',
+    "close": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     "trash": (
         '<polyline points="3 6 5 6 21 6"/>'
         '<path d="M8 6V4a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 16 4v2"/>'

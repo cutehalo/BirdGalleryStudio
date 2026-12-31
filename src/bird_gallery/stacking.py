@@ -143,8 +143,11 @@ def group_jpg_raw_stacks(
     return stacks
 
 
+_NAIVE_EPOCH = datetime(1970, 1, 1)
+
+
 def _frame_timestamp_ms(frame: PhotoStack) -> int | None:
-    """Return exact millisecond epoch for a frame using EXIF taken_at + taken_at_ms, or None."""
+    """Return exact millisecond offset from 1970-01-01 using EXIF taken_at + taken_at_ms, or None."""
     for m in frame.members:
         ta = m.exif.taken_at
         if not ta or len(ta) < 19:
@@ -152,8 +155,8 @@ def _frame_timestamp_ms(frame: PhotoStack) -> int | None:
         try:
             dt = datetime.fromisoformat(ta[:19])
             ms = int(m.exif.taken_at_ms or 0)
-            return int(dt.timestamp() * 1000) + ms
-        except ValueError:
+            return int((dt - _NAIVE_EPOCH).total_seconds() * 1000) + ms
+        except (ValueError, OSError, OverflowError):
             continue
     return None
 
@@ -408,7 +411,13 @@ def build_gallery_stacks(
             within_dt = (
                 prev_ts is not None and cur_ts is not None and 0 <= (cur_ts - prev_ts) <= 3000
             ) or (prev_ts is None or cur_ts is None)
-            if cur_seq == prev_seq + 1 and within_dt:
+            same_frame_deriv = (
+                cur_seq == prev_seq
+                and prev_ts is not None
+                and cur_ts is not None
+                and cur_ts == prev_ts
+            )
+            if (cur_seq == prev_seq + 1 and within_dt) or same_frame_deriv:
                 run.append(idx)
             else:
                 if len(run) >= 2:
@@ -436,17 +445,29 @@ def build_gallery_stacks(
             continue
         idxs.sort(key=_get_sort_key)
         run = [idxs[0]]
+        first_bgid = _frame_burst_group_id(frames[idxs[0]])
+        run_bgids: set[str] = {first_bgid} if first_bgid else set()
         prev_ts = _get_ts(idxs[0])
         for idx in idxs[1:]:
             cur_ts = _get_ts(idx)
-            if prev_ts is not None and cur_ts is not None and 0 <= (cur_ts - prev_ts) <= gap_ms:
+            cur_bgid = _frame_burst_group_id(frames[idx])
+            bgid_conflict = bool(cur_bgid and run_bgids and cur_bgid not in run_bgids)
+            if (
+                not bgid_conflict
+                and prev_ts is not None
+                and cur_ts is not None
+                and 0 <= (cur_ts - prev_ts) <= gap_ms
+            ):
                 run.append(idx)
+                if cur_bgid:
+                    run_bgids.add(cur_bgid)
             else:
                 if len(run) >= 2:
                     sid = f"time:{folder}|{frames[run[0]].primary.file_path}"
                     for r_i in run:
                         frame_group[r_i] = (sid, "time")
                 run = [idx]
+                run_bgids = {cur_bgid} if cur_bgid else set()
             prev_ts = cur_ts
         if len(run) >= 2:
             sid = f"time:{folder}|{frames[run[0]].primary.file_path}"

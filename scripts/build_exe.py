@@ -255,28 +255,54 @@ def build() -> None:
             if old_dir.exists():
                 shutil.rmtree(old_dir, ignore_errors=True)
 
-    # Preserve any live portable user database & thumbnail cache inside dist/BirdGalleryStudio before PyInstaller wipes it
+    # Preserve any live portable user database & thumbnail cache inside dist/BirdGalleryStudio before PyInstaller wipes it.
+    # NEVER delete a non-empty stash_dir from a previously interrupted build — recover/carry it over safely!
     stash_dir = BUILD_DIR / "_preserve_user_data"
+    preserve_targets = (
+        "bird_gallery.db",
+        "bird_gallery.db-wal",
+        "bird_gallery.db-shm",
+        ".bird_gallery_cache",
+        "ui_style_override.json",
+    )
     preserved_names: list[str] = []
     bundle_dir = DIST_DIR / "BirdGalleryStudio"
-    if not is_macos and bundle_dir.exists():
-        if stash_dir.exists():
-            shutil.rmtree(stash_dir, ignore_errors=True)
-        for name in ("bird_gallery.db", "bird_gallery.db-wal", "bird_gallery.db-shm", ".bird_gallery_cache", "ui_style_override.json"):
-            src_item = bundle_dir / name
-            if src_item.exists():
-                stash_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src_item), str(stash_dir / name))
-                preserved_names.append(name)
-        if preserved_names:
-            print(f"[preserve] Stashed live user data before rebuild: {', '.join(preserved_names)}")
 
-    print(f"[build] Running PyInstaller ({'macOS .app bundle' if is_macos else 'Windows --onedir fast-start bundle'})...")
     try:
+        if not is_macos:
+            if stash_dir.exists():
+                for name in preserve_targets:
+                    stranded = stash_dir / name
+                    if stranded.exists():
+                        preserved_names.append(name)
+                if preserved_names:
+                    print(
+                        f"[preserve] Detected stranded user data from an interrupted build — keeping safe: {', '.join(preserved_names)}"
+                    )
+            if bundle_dir.exists():
+                for name in preserve_targets:
+                    src_item = bundle_dir / name
+                    if src_item.exists():
+                        stash_dir.mkdir(parents=True, exist_ok=True)
+                        dst_stash = stash_dir / name
+                        if dst_stash.exists():
+                            # Keep newer / existing stranded stash untouched unless bundle copy is newer
+                            if src_item.is_file() and dst_stash.is_file() and src_item.stat().st_mtime > dst_stash.stat().st_mtime:
+                                dst_stash.unlink(missing_ok=True)
+                                shutil.move(str(src_item), str(dst_stash))
+                        else:
+                            shutil.move(str(src_item), str(dst_stash))
+                        if name not in preserved_names:
+                            preserved_names.append(name)
+                if preserved_names:
+                    print(f"[preserve] Stashed live user data before rebuild: {', '.join(preserved_names)}")
+
+        print(f"[build] Running PyInstaller ({'macOS .app bundle' if is_macos else 'Windows --onedir fast-start bundle'})...")
         subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
     finally:
         if preserved_names and stash_dir.exists():
             bundle_dir.mkdir(parents=True, exist_ok=True)
+            restored: list[str] = []
             for name in preserved_names:
                 stashed = stash_dir / name
                 if stashed.exists():
@@ -287,8 +313,14 @@ def build() -> None:
                         else:
                             dst_item.unlink(missing_ok=True)
                     shutil.move(str(stashed), str(dst_item))
-            shutil.rmtree(stash_dir, ignore_errors=True)
-            print(f"[preserve] Restored live user data into {bundle_dir}: {', '.join(preserved_names)}")
+                    restored.append(name)
+            try:
+                if stash_dir.exists() and not any(stash_dir.iterdir()):
+                    stash_dir.rmdir()
+            except OSError:
+                pass
+            if restored:
+                print(f"[preserve] Restored live user data into {bundle_dir}: {', '.join(restored)}")
 
     # Trim any residual WebEngine/OpenGL software rasterizer/unused translation packs (zero feature/quality impact)
     keep_locales = {"zh-cn.pak", "zh-tw.pak", "en-us.pak", "en-gb.pak"}

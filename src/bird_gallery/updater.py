@@ -515,11 +515,19 @@ def stage_windows_exe_from_archive(downloaded_path: Path, staging_dir: Path) -> 
             ]
             if internal_members:
                 staged_internal.mkdir(parents=True, exist_ok=True)
+                internal_root = staged_internal.resolve()
                 for info in internal_members:
                     rel_str = info.filename[len(internal_prefix) :]
-                    if not rel_str or ".." in Path(rel_str).parts:
+                    if not rel_str or rel_str.startswith(("/", "\\")):
                         continue
-                    dest_file = staged_internal / Path(rel_str)
+                    rel_path = Path(rel_str)
+                    if rel_path.is_absolute() or rel_path.drive or ".." in rel_path.parts:
+                        continue
+                    if any(":" in part for part in rel_path.parts):
+                        continue
+                    dest_file = (staged_internal / rel_path).resolve()
+                    if not dest_file.is_relative_to(internal_root):
+                        continue
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(info, "r") as src, dest_file.open("wb") as dst:
                         shutil.copyfileobj(src, dst, length=1024 * 1024)
@@ -586,57 +594,62 @@ def create_windows_updater_script(
             f'set "INT_SOURCE={staged_internal}"',
         ])
     lines.extend([
-        "setlocal EnableDelayedExpansion",
+        "rem Keep delayed expansion disabled so paths containing '!' are never corrupted",
         "rem Give exiting parent/child PyInstaller processes a brief moment to release locks",
         "ping -n 2 127.0.0.1 >nul",
         "set /a TRIES=0",
         ":swap_loop",
         'if not exist "%SOURCE%" goto end_fail',
         'if exist "%BACKUP%" del /F /Q "%BACKUP%" >nul 2>&1',
-        'if exist "%TARGET%" (',
-        '  move /Y "%TARGET%" "%BACKUP%" >nul 2>&1',
-        '  if errorlevel 1 (',
-        '    set /a TRIES+=1',
-        '    if !TRIES! GEQ 45 goto end_fail',
-        '    ping -n 2 127.0.0.1 >nul',
-        '    goto swap_loop',
-        '  )',
-        ')',
+        'if not exist "%TARGET%" goto move_new_exe',
+        'move /Y "%TARGET%" "%BACKUP%" >nul 2>&1',
+        "if not errorlevel 1 goto move_new_exe",
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 45 goto end_fail",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto swap_loop",
+        ":move_new_exe",
         'move /Y "%SOURCE%" "%TARGET%" >nul 2>&1',
-        'if errorlevel 1 (',
-        '  copy /Y "%SOURCE%" "%TARGET%" >nul 2>&1',
-        '  if errorlevel 1 (',
-        '    if exist "%BACKUP%" move /Y "%BACKUP%" "%TARGET%" >nul 2>&1',
-        '    set /a TRIES+=1',
-        '    if !TRIES! GEQ 45 goto end_fail',
-        '    ping -n 2 127.0.0.1 >nul',
-        '    goto swap_loop',
-        '  )',
+        "if not errorlevel 1 goto after_exe_swap",
+        'copy /Y "%SOURCE%" "%TARGET%" >nul 2>&1',
+        "if not errorlevel 1 (",
         '  del /F /Q "%SOURCE%" >nul 2>&1',
-        ')',
+        "  goto after_exe_swap",
+        ")",
+        'if exist "%BACKUP%" move /Y "%BACKUP%" "%TARGET%" >nul 2>&1',
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 45 goto end_fail",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto swap_loop",
+        ":after_exe_swap",
     ])
     if has_internal_update:
         lines.extend([
             "set /a INT_TRIES=0",
             ":swap_internal_loop",
             'if exist "%INT_BACKUP%" rmdir /S /Q "%INT_BACKUP%" >nul 2>&1',
-            'if exist "%INT_TARGET%" (',
-            '  move /Y "%INT_TARGET%" "%INT_BACKUP%" >nul 2>&1',
-            '  if errorlevel 1 (',
-            '    set /a INT_TRIES+=1',
-            '    if !INT_TRIES! GEQ 45 goto end_fail',
-            '    ping -n 2 127.0.0.1 >nul',
-            '    goto swap_internal_loop',
-            '  )',
-            ')',
+            'if not exist "%INT_TARGET%" goto move_new_internal',
+            'move /Y "%INT_TARGET%" "%INT_BACKUP%" >nul 2>&1',
+            "if not errorlevel 1 goto move_new_internal",
+            "set /a INT_TRIES+=1",
+            "if %INT_TRIES% GEQ 45 goto end_fail",
+            "ping -n 2 127.0.0.1 >nul",
+            "goto swap_internal_loop",
+            ":move_new_internal",
             'move /Y "%INT_SOURCE%" "%INT_TARGET%" >nul 2>&1',
-            'if errorlevel 1 (',
-            '  if exist "%INT_BACKUP%" move /Y "%INT_BACKUP%" "%INT_TARGET%" >nul 2>&1',
-            '  set /a INT_TRIES+=1',
-            '  if !INT_TRIES! GEQ 45 goto end_fail',
-            '  ping -n 2 127.0.0.1 >nul',
-            '  goto swap_internal_loop',
-            ')',
+            "if not errorlevel 1 goto after_internal_swap",
+            'xcopy /E /I /H /Y /Q "%INT_SOURCE%" "%INT_TARGET%" >nul 2>&1',
+            "if not errorlevel 1 (",
+            '  rmdir /S /Q "%INT_SOURCE%" >nul 2>&1',
+            "  goto after_internal_swap",
+            ")",
+            'if exist "%INT_TARGET%" rmdir /S /Q "%INT_TARGET%" >nul 2>&1',
+            'if exist "%INT_BACKUP%" move /Y "%INT_BACKUP%" "%INT_TARGET%" >nul 2>&1',
+            "set /a INT_TRIES+=1",
+            "if %INT_TRIES% GEQ 45 goto end_fail",
+            "ping -n 2 127.0.0.1 >nul",
+            "goto swap_internal_loop",
+            ":after_internal_swap",
             'if exist "%INT_BACKUP%" rmdir /S /Q "%INT_BACKUP%" >nul 2>&1',
         ])
     lines.extend([
@@ -649,8 +662,14 @@ def create_windows_updater_script(
         relaunch_line,
         '(goto) 2>nul & del /F /Q "%~f0" >nul 2>&1',
         ":end_fail",
-        'if not exist "%TARGET%" if exist "%BACKUP%" move /Y "%BACKUP%" "%TARGET%" >nul 2>&1',
-        'if defined INT_TARGET if not exist "%INT_TARGET%" if exist "%INT_BACKUP%" move /Y "%INT_BACKUP%" "%INT_TARGET%" >nul 2>&1',
+        'if exist "%BACKUP%" (',
+        '  if exist "%TARGET%" del /F /Q "%TARGET%" >nul 2>&1',
+        '  move /Y "%BACKUP%" "%TARGET%" >nul 2>&1',
+        ')',
+        'if defined INT_TARGET if exist "%INT_BACKUP%" (',
+        '  if exist "%INT_TARGET%" rmdir /S /Q "%INT_TARGET%" >nul 2>&1',
+        '  move /Y "%INT_BACKUP%" "%INT_TARGET%" >nul 2>&1',
+        ')',
         "exit /b 1",
     ])
     script_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")

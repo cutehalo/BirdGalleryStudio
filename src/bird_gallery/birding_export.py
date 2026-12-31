@@ -24,6 +24,7 @@ PLATFORM_EBIRD = "ebird"            # eBird（AviList 名录 .csv）
 _ILLEGAL_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 _PLATFORM_TAXONOMY_CACHE: dict[str, dict[str, str]] | None = None
 _PLATFORM_CN_SPLITS_CACHE: dict[str, str] | None = None
+_DEFAULT_TAXONOMY_CACHE: TaxonomyMapper | None = None
 
 # Fallback China split redirects in case an older bundle without `cn_splits` is loaded
 _DEFAULT_CN_SPLITS: dict[str, str] = {
@@ -115,6 +116,13 @@ class ResolvedPlatformSpecies:
         return ""
 
 
+def _get_fallback_taxonomy() -> TaxonomyMapper:
+    global _DEFAULT_TAXONOMY_CACHE
+    if _DEFAULT_TAXONOMY_CACHE is None:
+        _DEFAULT_TAXONOMY_CACHE = TaxonomyMapper()
+    return _DEFAULT_TAXONOMY_CACHE
+
+
 def resolve_species_for_platform(
     species_cn: str,
     taxonomy: TaxonomyMapper | None = None,
@@ -125,29 +133,40 @@ def resolve_species_for_platform(
     src = (species_cn or "").strip()
     pmap = load_platform_taxonomy_map()
     cn_splits = _load_platform_cn_splits()
+    tax = taxonomy if taxonomy is not None else _get_fallback_taxonomy()
 
     taxon = None
-    if taxonomy is not None:
-        taxon = taxonomy.lookup_by_cn(src)
-        if taxon is None and scientific_hint:
-            taxon = taxonomy.lookup(scientific_hint)
-        if taxon is None and src in BIRDREPORT_SYNONYM_TO_SCI:
-            taxon = taxonomy.lookup(BIRDREPORT_SYNONYM_TO_SCI[src])
+    if scientific_hint:
+        taxon = tax.lookup(scientific_hint)
+    if taxon is None and src:
+        taxon = tax.lookup_by_cn(src)
+    if taxon is None and src in BIRDREPORT_SYNONYM_TO_SCI:
+        taxon = tax.lookup(BIRDREPORT_SYNONYM_TO_SCI[src])
 
-    # Prioritize explicit China taxonomic split mapping (e.g., Zheng 4th `赤红山椒鸟` -> AviList `Pericrocotus speciosus`)
+    # Prefer exact pmap hit from unambiguous taxon/scientific_hint before applying fallback cn_splits,
+    # so Zheng 4th species like 海南画眉 (Garrulax owstoni -> z='海南画眉', a='画眉') keep distinct BirdReport names!
+    taxon_sci = (taxon.scientific_name.strip() if taxon and taxon.scientific_name else "") or scientific_hint.strip()
+    taxon_key = TaxonomyMapper.normalize_scientific(taxon_sci) if taxon_sci else ""
     split_sci = cn_splits.get(src, "")
-    sci_raw = ""
-    if split_sci:
+
+    if taxon_key and taxon_key in pmap:
+        sci_raw = taxon_sci
+        entry = pmap[taxon_key]
+    elif split_sci and split_sci in pmap:
         sci_raw = split_sci
-    elif taxon is not None and taxon.scientific_name:
-        sci_raw = taxon.scientific_name.strip()
-    elif scientific_hint:
-        sci_raw = scientific_hint.strip()
+        entry = pmap[split_sci]
+    elif taxon_sci:
+        sci_raw = taxon_sci
+        entry = pmap.get(taxon_key, {})
+    elif split_sci:
+        sci_raw = split_sci
+        entry = {}
     elif src in BIRDREPORT_SYNONYM_TO_SCI:
         sci_raw = BIRDREPORT_SYNONYM_TO_SCI[src]
-
-    sci_key = TaxonomyMapper.normalize_scientific(sci_raw) if sci_raw else ""
-    entry = pmap.get(sci_key, {})
+        entry = pmap.get(TaxonomyMapper.normalize_scientific(sci_raw), {})
+    else:
+        sci_raw = ""
+        entry = {}
 
     avilist_sci = str(entry.get("s") or sci_raw or "").strip()
     parts = avilist_sci.split()
@@ -224,11 +243,11 @@ def _clean_csv_text(val: str) -> str:
 
 def export_birding_records_xls(
     output_path: Path | str,
-    records: Sequence[tuple[str, int]],
+    records: Sequence[tuple[str, int] | tuple[str, int, str]],
     *,
     taxonomy: TaxonomyMapper | None = None,
 ) -> Path:
-    """Write `(species_cn, count)` rows to standard BIFF8 `.xls` (`Sheet1`: `中文名`, `数量`) using Zheng 4th names."""
+    """Write `(species_cn, count[, scientific_hint])` rows to standard BIFF8 `.xls` (`Sheet1`: `中文名`, `数量`)."""
     dest = Path(output_path)
     if dest.suffix.lower() != ".xls":
         dest = dest.with_suffix(".xls")
@@ -245,17 +264,23 @@ def export_birding_records_xls(
     ws.write(0, 0, "中文名", header_style)
     ws.write(0, 1, "数量", header_style)
 
-    row_idx = 1
-    for species_cn, count in records:
-        sp_raw = str(species_cn or "").strip()
+    # Merge any synonym / split rows that map to the same Zheng 4th BirdReport species name
+    merged_rows: dict[str, int] = {}
+    for rec in records:
+        sp_raw = str(rec[0] or "").strip()
         if not sp_raw:
             continue
-        resolved = resolve_species_for_platform(sp_raw, taxonomy)
+        sci_hint = str(rec[2] or "").strip() if len(rec) >= 3 else ""
+        resolved = resolve_species_for_platform(sp_raw, taxonomy, scientific_hint=sci_hint)
         target_cn = resolved.birdreport_cn or sp_raw
         try:
-            qty = max(1, int(count))
+            qty = max(1, int(rec[1]))
         except (TypeError, ValueError):
             qty = 1
+        merged_rows[target_cn] = merged_rows.get(target_cn, 0) + qty
+
+    row_idx = 1
+    for target_cn, qty in merged_rows.items():
         ws.write(row_idx, 0, target_cn)
         ws.write(row_idx, 1, qty)
         row_idx += 1
@@ -269,7 +294,7 @@ def export_birding_records_xls(
 
 def export_birding_records_ebird_csv(
     output_path: Path | str,
-    records: Sequence[tuple[str, int]],
+    records: Sequence[tuple[str, int] | tuple[str, int, str]],
     *,
     taxonomy: TaxonomyMapper | None = None,
     date_str: str = "",
@@ -302,23 +327,37 @@ def export_birding_records_ebird_csv(
     obs_str = str(max(1, int(observers)))
     sub_note = _clean_csv_text(submission_comments)
 
+    # Merge any synonym / lumped rows that resolve to the same AviList species
+    merged_ebird: dict[tuple[str, str], tuple[str, str, str, int]] = {}
+    for rec in records:
+        sp_raw = str(rec[0] or "").strip()
+        if not sp_raw:
+            continue
+        sci_hint = str(rec[2] or "").strip() if len(rec) >= 3 else ""
+        resolved = resolve_species_for_platform(sp_raw, taxonomy, scientific_hint=sci_hint)
+        try:
+            qty = max(1, int(rec[1]))
+        except (TypeError, ValueError):
+            qty = 1
+        cn_col = _clean_csv_text(resolved.avilist_cn or sp_raw or resolved.avilist_en)
+        gen_col = _clean_csv_text(resolved.avilist_genus)
+        sp_col = _clean_csv_text(resolved.avilist_species)
+        dedup_key = (gen_col.lower(), sp_col.lower()) if (gen_col and sp_col) else (cn_col.lower(), "")
+        if dedup_key in merged_ebird:
+            prev_cn, prev_g, prev_s, prev_q = merged_ebird[dedup_key]
+            merged_ebird[dedup_key] = (prev_cn, prev_g, prev_s, prev_q + qty)
+        else:
+            merged_ebird[dedup_key] = (cn_col, gen_col, sp_col, qty)
+
     # eBird Record Format (Extended): strict 19 positional columns, UTF-8, NO header row
     with open(dest, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, delimiter=",", quoting=csv.QUOTE_MINIMAL)
-        for species_cn, count in records:
-            sp_raw = str(species_cn or "").strip()
-            if not sp_raw:
-                continue
-            resolved = resolve_species_for_platform(sp_raw, taxonomy)
-            try:
-                qty = max(1, int(count))
-            except (TypeError, ValueError):
-                qty = 1
+        for cn_col, gen_col, sp_col, qty in merged_ebird.values():
             writer.writerow(
                 [
-                    _clean_csv_text(resolved.avilist_cn or sp_raw or resolved.avilist_en),  # 1. Common Name (AviList 中文名)
-                    _clean_csv_text(resolved.avilist_genus),                                # 2. Genus (AviList)
-                    _clean_csv_text(resolved.avilist_species),                              # 3. Species (AviList)
+                    cn_col,                                                                 # 1. Common Name (AviList 中文名)
+                    gen_col,                                                                # 2. Genus (AviList)
+                    sp_col,                                                                 # 3. Species (AviList)
                     str(qty),                                                               # 4. Number
                     "",                                                                     # 5. Species Comments
                     loc_clean,                                                              # 6. Location Name

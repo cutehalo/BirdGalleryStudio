@@ -979,6 +979,13 @@ def classify_focus_verdict(
 def reclassify_result(res: FocusEvalResult, *, sharp_threshold: float, blur_threshold: float) -> None:
     if res.primary_bird is None or res.verdict in (VERDICT_NO_BIRD, VERDICT_ERROR):
         return
+    if res.af_status in ("stolen", "hit_bbox", "missed") and res.af_point_sharpness is not None:
+        new_stolen = bool(
+            res.af_point_sharpness >= max(44.0, float(blur_threshold) + 8.0)
+            and (res.af_point_sharpness - res.bird_sharpness) >= 11.0
+        )
+        res.focus_stolen = new_stolen
+        res.af_status = "stolen" if new_stolen else ("hit_bbox" if res.primary_bird.af_on_bbox else "missed")
     v, lbl, reason, ov = classify_focus_verdict(
         s_bird=res.bird_sharpness,
         af_status=res.af_status,

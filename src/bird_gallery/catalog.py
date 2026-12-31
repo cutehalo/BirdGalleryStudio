@@ -345,6 +345,15 @@ class CatalogService:
         import re
 
         photographed = self.db.get_photographed_species_summary()
+        # Resolve custom species_covers across Zheng 4th <-> AviList aliases so covers survive standard switches
+        custom_cover_by_canon: dict[str, tuple[int, str | None, str | None, tuple[float, float, float, float] | None]] = {}
+        for raw_cov_cn, cov_pid, cov_thumb, cov_fp, cov_crop in self.db.list_species_cover_records():
+            ctax = self.taxonomy.lookup_by_cn(raw_cov_cn)
+            canon_cov_cn = ctax.common_name_cn if ctax is not None and ctax.common_name_cn else raw_cov_cn
+            # Exact active-standard match takes priority over older alias match
+            if canon_cov_cn not in custom_cover_by_canon or raw_cov_cn == canon_cov_cn:
+                custom_cover_by_canon[canon_cov_cn] = (cov_pid, cov_thumb, cov_fp, cov_crop)
+
         lit_by_cn: dict[str, dict[str, object]] = {}
         for item in photographed:
             raw_cn = str(item["species_cn"])
@@ -366,6 +375,14 @@ class CatalogService:
                 td = item.get("first_seen_date")
                 if td and (not existing.get("first_seen_date") or str(td) < str(existing["first_seen_date"])):
                     existing["first_seen_date"] = td
+
+        for canon_cn, cov_tuple in custom_cover_by_canon.items():
+            if canon_cn in lit_by_cn:
+                cov_pid, cov_thumb, cov_fp, cov_crop = cov_tuple
+                lit_by_cn[canon_cn]["cover_photo_id"] = cov_pid
+                lit_by_cn[canon_cn]["cover_thumbnail_path"] = cov_thumb
+                lit_by_cn[canon_cn]["cover_file_path"] = cov_fp
+                lit_by_cn[canon_cn]["cover_crop"] = cov_crop
 
         china_only = scope == "china"
         seen_cn: set[str] = set()

@@ -322,10 +322,9 @@ class AutoSpeciesBatchWorker(QThread):
         except Exception as exc:
             if not self._cancel.is_set():
                 self.failed.emit(str(exc))
-            else:
-                cancelled = True
-        finally:
-            self.finished_run.emit(done_groups, round(time.perf_counter() - t0, 2), cancelled)
+                return
+            cancelled = True
+        self.finished_run.emit(done_groups, round(time.perf_counter() - t0, 2), cancelled)
 
 
 class AutoSpeciesReviewDialog(QDialog):
@@ -1076,6 +1075,10 @@ class AutoSpeciesReviewDialog(QDialog):
         if self._on_apply_assignments is not None:
             self.applied_count = int(self._on_apply_assignments(assignments))
         self.accept()
+
+    def done(self, result: int) -> None:
+        self._stop_batch(silent=True)
+        super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._stop_batch(silent=True)

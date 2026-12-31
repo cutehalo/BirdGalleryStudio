@@ -540,6 +540,11 @@ class MainWindow(QMainWindow):
         # 1. Grid View: burst badge click + hover horizontal scrub preview on collapsed burst stacks
         if vp is not None and watched is vp:
             ev_type = event.type()
+            if ev_type == QEvent.Type.Resize:
+                if hasattr(self, "selection_dock"):
+                    self.selection_dock.reposition()
+                if hasattr(self, "species_scrubber"):
+                    self.species_scrubber.reposition()
             if self._swallow_grid_burst_release:
                 if ev_type == QEvent.Type.MouseButtonRelease:
                     self._swallow_grid_burst_release = False
@@ -762,8 +767,8 @@ class MainWindow(QMainWindow):
         header.setFixedHeight(52)
         self._top_header_bar = header
         h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(14, 7, 14, 7)
-        h_layout.setSpacing(8)
+        h_layout.setContentsMargins(10, 7, 10, 7)
+        h_layout.setSpacing(6)
 
         # Left Zone: Studio Brand + Primary Actions
         self.lbl_logo = QLabel()
@@ -937,8 +942,8 @@ class MainWindow(QMainWindow):
         self.search_box.setObjectName("SpotlightSearch")
         self.search_box.setPlaceholderText("搜索鸟种 / 拼音 / 观鸟点 / 文件名...")
         self.search_box.setClearButtonEnabled(True)
-        self.search_box.setMinimumWidth(185)
-        self.search_box.setMaximumWidth(240)
+        self.search_box.setMinimumWidth(136)
+        self.search_box.setMaximumWidth(230)
         self.search_box.textChanged.connect(self._on_search_text_changed)
         self.search_box.returnPressed.connect(self._on_search_return_pressed)
         h_layout.addWidget(self.search_box)
@@ -954,6 +959,9 @@ class MainWindow(QMainWindow):
         h_layout.addWidget(self.btn_command_palette)
 
         self.combo_sort = QComboBox()
+        self.combo_sort.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_sort.setMinimumContentsLength(5)
+        self.combo_sort.setMaximumWidth(124)
         self.combo_sort.addItem("最新拍摄", "taken_at_desc")
         self.combo_sort.addItem("最早拍摄", "taken_at_asc")
         self.combo_sort.addItem("文件名", "name_asc")
@@ -968,7 +976,7 @@ class MainWindow(QMainWindow):
         self.slider_thumb = QSlider(Qt.Orientation.Horizontal)
         self.slider_thumb.setRange(120, 260)
         self.slider_thumb.setValue(self._thumb_size)
-        self.slider_thumb.setFixedWidth(78)
+        self.slider_thumb.setFixedWidth(66)
         self.slider_thumb.setTracking(False)
         self.slider_thumb.valueChanged.connect(self._on_thumb_size_changed)
         h_layout.addWidget(self.slider_thumb)
@@ -979,7 +987,7 @@ class MainWindow(QMainWindow):
         h_layout.addWidget(div_theme)
 
         self.btn_zen_mode = QPushButton()
-        self.btn_zen_mode.setObjectName("SubtleActionBtn")
+        self.btn_zen_mode.setObjectName("HeaderIconBtn")
         self.btn_zen_mode.setCheckable(True)
         self.btn_zen_mode.setFixedSize(32, 30)
         self.btn_zen_mode.setIconSize(QSize(15, 15))
@@ -998,7 +1006,7 @@ class MainWindow(QMainWindow):
         h_layout.addWidget(self.btn_theme_switch)
 
         self.btn_settings = QPushButton()
-        self.btn_settings.setObjectName("SubtleActionBtn")
+        self.btn_settings.setObjectName("HeaderIconBtn")
         self.btn_settings.setFixedSize(32, 30)
         self.btn_settings.setIconSize(QSize(15, 15))
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1344,7 +1352,9 @@ class MainWindow(QMainWindow):
         self.loupe_widget.exposure_boost_changed.connect(
             lambda params, sync_ai: self.inspector.set_ai_exposure_boost(params, sync_enabled=sync_ai)
         )
-        self.loupe_widget.exposure_ai_identify_requested.connect(self.inspector.trigger_ai_identify)
+        self.loupe_widget.exposure_ai_identify_requested.connect(
+            lambda: self.inspector.trigger_ai_identify(force_exposure_boost=True)
+        )
         self.loupe_widget.set_ai_identify_available(is_birdtrace_installed(self.db_path.parent))
         self.inspector.set_session_ai_hooks(
             self._get_session_ai_result,
@@ -1377,9 +1387,9 @@ class MainWindow(QMainWindow):
         sc_undo.setContext(Qt.ShortcutContext.WindowShortcut)
         sc_undo.activated.connect(self._shortcut_undo)
 
-        QShortcut(QKeySequence("G"), self).activated.connect(lambda: self._switch_center_mode(0))
-        QShortcut(QKeySequence("E"), self).activated.connect(lambda: self._switch_center_mode(1))
-        QShortcut(QKeySequence("B"), self).activated.connect(lambda: self._switch_center_mode(2))
+        QShortcut(QKeySequence("G"), self).activated.connect(lambda: self._shortcut_switch_center_mode(0))
+        QShortcut(QKeySequence("E"), self).activated.connect(lambda: self._shortcut_switch_center_mode(1))
+        QShortcut(QKeySequence("B"), self).activated.connect(lambda: self._shortcut_switch_center_mode(2))
         QShortcut(QKeySequence("C"), self).activated.connect(self._shortcut_compare_photos)
         QShortcut(QKeySequence("S"), self).activated.connect(self._shortcut_toggle_burst_stack)
         QShortcut(QKeySequence("L"), self).activated.connect(self._shortcut_toggle_exposure_tool)
@@ -1478,9 +1488,14 @@ class MainWindow(QMainWindow):
         self.inspector._show_feedback(msg)
         return True
 
+    def _shortcut_switch_center_mode(self, mode_idx: int) -> None:
+        if self._focus_in_text_editor():
+            return
+        self._switch_center_mode(mode_idx)
+
     def _focus_in_text_editor(self) -> bool:
         fw = self.focusWidget()
-        return isinstance(fw, (QLineEdit, QComboBox))
+        return isinstance(fw, (QLineEdit, QPlainTextEdit, QComboBox))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._stop_focus_batch(silent=True)
@@ -1505,6 +1520,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_toast"):
             self._toast._hide_timer.stop()
             self._toast._motion_timer.stop()
+        if hasattr(self, "loupe_widget"):
+            self.loupe_widget.release_file_handles()
+        if hasattr(self, "inspector"):
+            self.inspector.stop_background_workers()
         if hasattr(self, "navigator"):
             self.navigator.stop_background_workers()
         self._worker_tracker.cancel_all()
@@ -1764,8 +1783,14 @@ class MainWindow(QMainWindow):
         self.btn_mode_guide.setChecked(mode_idx == 2)
 
         if mode_idx == 1:
+            if grid_to_loupe_hero is not None:
+                self.loupe_widget.set_transition_deferral(True)
             self._filmstrip_model.notify_all_icons_changed()
             self._refresh_loupe_from_selection()
+            # If opening a sole missing photo auto-cleaned it and switched back to Grid, stop here!
+            if self.center_stack.currentIndex() != mode_idx:
+                self.loupe_widget.set_transition_deferral(False)
+                return
             self.btn_back_to_guide.setVisible(self._field_guide_return_state is not None)
         elif mode_idx == 2:
             self.btn_back_to_guide.setVisible(False)
@@ -1779,9 +1804,10 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_view_header.setText(self._current_view_title)
             self.btn_back_to_guide.setVisible(self._field_guide_return_state is not None)
-        if mode_idx != 1:
+        active_mode = self.center_stack.currentIndex()
+        if active_mode != 1:
             self.loupe_widget.set_ai_crop_mode(False)
-        self.inspector.set_loupe_mode(mode_idx == 1)
+        self.inspector.set_loupe_mode(active_mode == 1)
         self._sync_species_tag_bar_visibility()
         self._sync_focus_ui_visibility()
         self._sync_selection_dock()
@@ -1790,16 +1816,21 @@ class MainWindow(QMainWindow):
             start_rect, pm, photo = grid_to_loupe_hero
             end_rect = self._compute_loupe_target_rect(photo, pm)
             if end_rect is not None:
-                self._hero_overlay.start_morph(
+                started = self._hero_overlay.start_morph(
                     pm,
                     start_rect,
                     end_rect,
                     start_radius=10.0,
                     end_radius=3.0,
-                    duration_ms=170,
+                    duration_ms=205,
                     solid_backdrop=True,
                     landing_pulse=False,
+                    on_finished=lambda: self.loupe_widget.set_transition_deferral(False),
                 )
+                if not started:
+                    self.loupe_widget.set_transition_deferral(False)
+            else:
+                self.loupe_widget.set_transition_deferral(False)
         elif loupe_to_grid_hero is not None:
             start_rect, pm, photo = loupe_to_grid_hero
             end_rect = self._locate_grid_card_rect_for_photo(photo)
@@ -1810,7 +1841,7 @@ class MainWindow(QMainWindow):
                     end_rect,
                     start_radius=3.0,
                     end_radius=10.0,
-                    duration_ms=170,
+                    duration_ms=205,
                     solid_backdrop=False,
                     landing_pulse=True,
                 )
@@ -1852,7 +1883,7 @@ class MainWindow(QMainWindow):
                     end_rect,
                     start_radius=12.0,
                     end_radius=10.0,
-                    duration_ms=195,
+                    duration_ms=215,
                     scrim_alpha=0.22,
                     landing_pulse=True,
                 )
@@ -1889,7 +1920,7 @@ class MainWindow(QMainWindow):
                         dst[0],
                         start_radius=10.0,
                         end_radius=12.0,
-                        duration_ms=190,
+                        duration_ms=210,
                         scrim_alpha=0.20,
                         landing_pulse=True,
                     )
@@ -1923,6 +1954,10 @@ class MainWindow(QMainWindow):
         else:
             cell_w = base_w
         self.grid_list.setGridSize(QSize(cell_w, cell_h))
+        if hasattr(self, "selection_dock"):
+            self.selection_dock.reposition()
+        if hasattr(self, "species_scrubber"):
+            self.species_scrubber.reposition()
 
     def _apply_grid_metrics(self) -> None:
         s = self._thumb_size
@@ -1952,6 +1987,28 @@ class MainWindow(QMainWindow):
             self._thumb_requeue_timer.stop()
         self._thumb_requeue_pending.clear()
         self._failed_thumb_paths.clear()
+
+    def _cancel_and_wait_view_workers(self, timeout_ms: int = 800) -> None:
+        """Cancel and wait ONLY for view/thumbnail/preview file readers, preserving background import/backfill."""
+        targets = []
+        for attr in ("_active_scan_worker", "_active_grid_loader", "_active_thumb_worker", "_scrub_worker"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                targets.append(w)
+        for w in list(self._worker_tracker._active):
+            if isinstance(w, (ThumbnailStreamWorker, DiskFolderScanWorker, LibraryGridLoadWorker)):
+                if w not in targets:
+                    targets.append(w)
+        self._cancel_active_view_workers()
+        if getattr(self, "_scrub_worker", None) is not None:
+            self._scrub_worker.cancel()
+        for w in targets:
+            try:
+                if hasattr(w, "cancel"):
+                    w.cancel()
+                w.wait(timeout_ms)
+            except RuntimeError:
+                pass
 
     def _get_cached_qimage(self, key: tuple[str, int]) -> QImage | None:
         img = self._qimage_cache.get(key)
@@ -2125,10 +2182,13 @@ class MainWindow(QMainWindow):
 
     def set_taxonomy_display_standard(self, standard: str) -> None:
         """Switch bird species naming standard ('avilist' vs 'zheng4') across Field Guide, Sidebar, Grid & Inspector."""
+        from bird_gallery.birdtrace_ai import clear_cached_classifier
+
         norm = normalize_taxonomy_standard(standard)
         self._taxonomy_standard = norm
         self.db.set_setting(TAXONOMY_STANDARD_SETTING_KEY, norm)
         self.taxonomy.set_display_standard(norm)
+        clear_cached_classifier()
 
         # Update view header if currently viewing a specific species or Field Guide
         if self._base_query.exact_species_cn:
@@ -2353,6 +2413,13 @@ class MainWindow(QMainWindow):
             sel_paths = {anchor_path} if anchor_path else None
             if self._disk_preview_mode and self._raw_disk_records:
                 self._rebuild_disk_preview_from_cache(
+                    explicit_selected_paths=sel_paths,
+                    restore_scroll_y=saved_scroll_y,
+                    anchor_path=anchor_path,
+                    anchor_viewport_y=anchor_viewport_y,
+                )
+            elif self._last_unfiltered_records and not self._grid_is_streaming:
+                self._rebuild_library_grid_from_cache(
                     explicit_selected_paths=sel_paths,
                     restore_scroll_y=saved_scroll_y,
                     anchor_path=anchor_path,
@@ -2603,10 +2670,12 @@ class MainWindow(QMainWindow):
 
     def _on_grid_scrollbar_moved(self, _value: int) -> None:
         self._center_sub_header.schedule_bleed_refresh()
-        self._sync_grid_species_scrubber(show_badge=True)
 
     def _sync_grid_species_scrubber(self, *, show_badge: bool) -> None:
         if not hasattr(self, "species_scrubber"):
+            return
+        if self.center_stack.currentIndex() != 0:
+            self.species_scrubber.floating_badge.setVisible(False)
             return
         if not self._current_photos:
             self.species_scrubber.set_photos([])
@@ -2690,7 +2759,17 @@ class MainWindow(QMainWindow):
             self._active_tag_filters = []
             self._filter_untagged_only = False
             self._sync_species_tag_bar_visibility()
-            first_limit = min(self._GRID_FIRST_PAGE_SIZE, int(effective_query.limit))
+            preserve_window = (
+                restore_scroll_y is not None
+                or anchor_path is not None
+                or explicit_selected_paths is not None
+            )
+            min_window = (
+                max(self._GRID_FIRST_PAGE_SIZE, len(self._last_unfiltered_records))
+                if preserve_window and self._last_unfiltered_records
+                else self._GRID_FIRST_PAGE_SIZE
+            )
+            first_limit = min(min_window, int(effective_query.limit))
             first_query = replace(effective_query, limit=first_limit, offset=0)
             raw_records = self.db.query_photos(first_query)
             has_more_pages = (len(raw_records) >= first_limit) and (int(effective_query.limit) > first_limit)
@@ -2785,6 +2864,13 @@ class MainWindow(QMainWindow):
         if is_done:
             self._grid_is_streaming = False
             self._active_grid_loader = None
+            if hasattr(self, "combo_sort") and str(self.combo_sort.currentData() or "") == "species_taxonomy":
+                live_scroll_y = self.grid_list.verticalScrollBar().value()
+                self._rebuild_library_grid_from_cache(
+                    preserve_selection=True,
+                    restore_scroll_y=live_scroll_y,
+                )
+                return
             raw_cnt = len(self._apply_focus_filter_to_records(self._last_unfiltered_records)) if self._focus_filter != "all" else len(self._last_unfiltered_records)
             self.lbl_view_count.setText(
                 self._format_view_count_text(len(self._current_photos), raw_cnt, 0, 0)
@@ -2868,8 +2954,8 @@ class MainWindow(QMainWindow):
         if w is not None:
             try:
                 if w.isRunning() and w.request_id == self._view_request_id and w.box_size == box_size:
-                    w.enqueue_tasks(tasks)
-                    return
+                    if w.enqueue_tasks(tasks):
+                        return
             except RuntimeError:
                 self._active_thumb_worker = None
         vis_start, vis_end = self.grid_list.visible_row_range()
@@ -2905,8 +2991,8 @@ class MainWindow(QMainWindow):
         if w is not None:
             try:
                 if w.isRunning() and w.request_id == self._view_request_id and w.box_size == box_size:
-                    w.enqueue_tasks([task])
-                    return
+                    if w.enqueue_tasks([task]):
+                        return
             except RuntimeError:
                 self._active_thumb_worker = None
         self._thumb_requeue_pending.append(task)
@@ -3040,10 +3126,9 @@ class MainWindow(QMainWindow):
         if w is not None:
             try:
                 if w.isRunning() and w.request_id == self._view_request_id and w.box_size == avail_img_box:
-                    w.set_priority_range(first_row, last_row)
-                    if missing:
-                        w.enqueue_tasks(missing)
-                    return
+                    if w.set_priority_range(first_row, last_row):
+                        if not missing or w.enqueue_tasks(missing):
+                            return
             except RuntimeError:
                 self._active_thumb_worker = None
         if not missing:
@@ -3631,12 +3716,8 @@ class MainWindow(QMainWindow):
                     next_surviving_path = rec.file_path
                     break
 
-        # Release any background image-reader / thumbnail worker handles before moving files to OS Recycle Bin
-        self._cancel_active_view_workers()
-        for w in list(self._worker_tracker._active):
-            if hasattr(w, "cancel"):
-                w.cancel()
-            w.wait(800)
+        # Release any view/thumbnail worker handles before moving files (do NOT cancel active imports/backfills)
+        self._cancel_and_wait_view_workers(800)
         self.loupe_widget.release_file_handles(seen_paths)
 
         trashed_paths: set[str] = set()
@@ -3657,6 +3738,7 @@ class MainWindow(QMainWindow):
 
         if trashed_db_ids:
             self.db.delete_photos(trashed_db_ids)
+            self.undo_manager.prune_photo_ids(trashed_db_ids)
 
         if trashed_paths:
             in_grid_view = self.center_stack.currentIndex() == 0
@@ -3720,10 +3802,12 @@ class MainWindow(QMainWindow):
                 self.inspector.set_selected_photos(self._get_selected_photos() or [self._current_photos[next_row]])
                 if was_loupe:
                     self.loupe_widget.display_photo_record(self._current_photos[next_row])
+                    self._sync_loupe_focus_eval(self._current_photos[next_row])
                 elif in_grid_view and flip_before and hasattr(self, "_grid_flip_overlay"):
                     self._grid_flip_overlay.play_reflow(self._current_photos, flip_before)
             else:
                 self.inspector.set_selected_photos([])
+                self.loupe_widget.set_focus_eval_result(None)
                 if was_loupe:
                     self._switch_center_mode(0)
 
@@ -3849,6 +3933,8 @@ class MainWindow(QMainWindow):
                             break
 
                 res = cleanup_missing_photo_records(self.db, mounted_missing, thumb_dir=self.thumbnail_dir)
+                if res.removed_photo_ids:
+                    self.undo_manager.prune_photo_ids(res.removed_photo_ids)
                 self._apply_removed_photo_paths_to_views(
                     removed_paths,
                     first_idx=first_idx,
@@ -3910,6 +3996,8 @@ class MainWindow(QMainWindow):
     def _on_missing_records_cleaned(self, result: CleanupResult) -> None:
         if result.removed_db_count <= 0:
             return
+        if result.removed_photo_ids:
+            self.undo_manager.prune_photo_ids(result.removed_photo_ids)
         self._apply_removed_photo_paths_to_views(set(result.removed_file_paths))
         thumb_note = f"及 {result.removed_thumb_count} 个残留缩略图" if result.removed_thumb_count else ""
         self._notify_toast(
@@ -3927,6 +4015,21 @@ class MainWindow(QMainWindow):
 
     def _step_photo(self, delta: int) -> None:
         if self._focus_in_text_editor() or not self._current_photos:
+            return
+        mode = self.center_stack.currentIndex()
+        if mode == 2:
+            # Never hijack arrow keys in Field Guide view
+            return
+        if mode == 0:
+            # Move selection directly in Grid view without triggering hidden Loupe decoding
+            sel_rows = sorted(it.row for it in self.grid_list.selectedItems())
+            cur_row = sel_rows[0] if sel_rows else max(0, self.grid_list.currentRow())
+            next_row = max(0, min(len(self._current_photos) - 1, cur_row + delta))
+            if next_row != cur_row or not sel_rows:
+                self.grid_list.select_rows_batch([next_row], clear_first=True)
+                it = self.grid_list.item(next_row)
+                if it is not None:
+                    self.grid_list.scrollToItem(it)
             return
         row = self.filmstrip.currentRow()
         if row < 0:
@@ -3965,6 +4068,9 @@ class MainWindow(QMainWindow):
                 or q.rejected_only
             ):
                 return False
+            sort_key = str(self.combo_sort.currentData() or "")
+            if sort_key == "species_taxonomy":
+                return False
         if modified_kind in ("location", "species_and_location"):
             if q.location_key or q.location_province or q.location_city:
                 return False
@@ -3982,7 +4088,7 @@ class MainWindow(QMainWindow):
             ):
                 return False
             sort_key = str(self.combo_sort.currentData() or "")
-            if sort_key in ("rating", "date_desc", "date_asc"):
+            if sort_key in ("rating_desc", "taken_at_desc", "taken_at_asc"):
                 return False
         return True
 
@@ -4030,9 +4136,31 @@ class MainWindow(QMainWindow):
                             st.primary = mf
                         row_changed = True
                         changed_paths.add(st.primary.file_path)
+                for fr in st.frames:
+                    if fr.primary.photo_id is not None and fr.primary.photo_id in fresh_map:
+                        fp_fresh = fresh_map[fr.primary.photo_id]
+                        if not fp_fresh.thumbnail_path and fr.primary.thumbnail_path:
+                            fp_fresh.thumbnail_path = fr.primary.thumbnail_path
+                        fr.primary = fp_fresh
+                        row_changed = True
+                    for fm_idx, fm in enumerate(fr.members):
+                        if fm.photo_id is not None and fm.photo_id in fresh_map:
+                            fmf = fresh_map[fm.photo_id]
+                            if not fmf.thumbnail_path and fm.thumbnail_path:
+                                fmf.thumbnail_path = fm.thumbnail_path
+                            fr.members[fm_idx] = fmf
+                            row_changed = True
 
             if row_changed:
                 changed_rows.append(idx)
+
+        if self._last_unfiltered_records:
+            for u_idx, u_rec in enumerate(self._last_unfiltered_records):
+                if u_rec.photo_id is not None and u_rec.photo_id in fresh_map:
+                    uf = fresh_map[u_rec.photo_id]
+                    if not uf.thumbnail_path and u_rec.thumbnail_path:
+                        uf.thumbnail_path = u_rec.thumbnail_path
+                    self._last_unfiltered_records[u_idx] = uf
 
         if changed_rows:
             if self._raw_disk_records:
@@ -4045,6 +4173,9 @@ class MainWindow(QMainWindow):
             self._evict_card_icon_cache_for_paths(changed_paths)
             self._grid_model.notify_rows_icon_changed(changed_rows)
             self._filmstrip_model.notify_rows_icon_changed(changed_rows)
+            if hasattr(self, "species_scrubber"):
+                self.species_scrubber.set_photos(self._current_photos)
+                self._sync_grid_species_scrubber(show_badge=False)
 
         selected = self._get_selected_photos()
         self.inspector.set_selected_photos(selected)
@@ -4241,12 +4372,8 @@ class MainWindow(QMainWindow):
         norm_target = os.path.normcase(os.path.normpath(str(resolved)))
         prefix = norm_target if norm_target.endswith(os.sep) else norm_target + os.sep
 
-        # Release all open file handles / workers inside this folder before calling moveToTrash
-        self._cancel_active_view_workers()
-        for w in list(self._worker_tracker._active):
-            if hasattr(w, "cancel"):
-                w.cancel()
-            w.wait(800)
+        # Release view/thumbnail file handles before calling moveToTrash (keep background imports alive)
+        self._cancel_and_wait_view_workers(800)
 
         release_set = {
             p.file_path
@@ -4278,6 +4405,7 @@ class MainWindow(QMainWindow):
             self._card_icon_cache.pop(k, None)
 
         self.navigator.fs_tree.remove_folder_node(str(resolved))
+        self.navigator.clear_deleted_disk_folder(str(resolved))
         self.navigator.refresh()
 
         if self._disk_preview_mode and self._disk_preview_folder:
@@ -4670,11 +4798,7 @@ class MainWindow(QMainWindow):
 
     def _release_file_handles_for_repo(self, paths: set[str]) -> None:
         """Stop thumbnail readers and release Loupe handles before moving/undoing files on Windows."""
-        self._cancel_active_view_workers()
-        for w in list(self._worker_tracker._active):
-            if hasattr(w, "cancel"):
-                w.cancel()
-            w.wait(600)
+        self._cancel_and_wait_view_workers(600)
         self.loupe_widget.release_file_handles(paths)
         for k in [k for k in self._qimage_cache if k[0] in paths]:
             self._qimage_cache.pop(k, None)
@@ -4756,7 +4880,8 @@ class MainWindow(QMainWindow):
         all_ids = self.catalog.ensure_indexed(all_members)
         cover_ids = self.catalog.ensure_indexed(stack.members)
         if all_ids and cover_ids:
-            self.db.set_stack_cover(cover_ids, all_ids)
+            with self.undo_manager.record(all_ids, f"设连拍封面「{stack.primary.file_name}」"):
+                self.db.set_stack_cover(cover_ids, all_ids)
             self._on_photos_modified(f"✓ 已将「{stack.primary.file_name}」设为本组连拍封面")
 
     def merge_stacks_manually(self, stacks: list[PhotoStack]) -> None:
@@ -4774,7 +4899,8 @@ class MainWindow(QMainWindow):
         if not ids:
             return
         token = f"m_{uuid.uuid4().hex[:10]}"
-        self.db.set_manual_stack(ids, token)
+        with self.undo_manager.record(ids, f"合并手动连拍堆叠（{len(stacks)} 项）"):
+            self.db.set_manual_stack(ids, token)
         if not self._stack_bursts:
             self.set_stack_bursts_enabled(True)
         self._expanded_burst_ids.discard(f"manual:{token}")
@@ -4788,7 +4914,8 @@ class MainWindow(QMainWindow):
         ids = self.catalog.ensure_indexed(all_members)
         if not ids:
             return
-        self.db.set_manual_stack(ids, UNGROUPED_STACK_TOKEN)
+        with self.undo_manager.record(ids, f"拆散连拍堆叠（{stack.burst_count} 帧）"):
+            self.db.set_manual_stack(ids, UNGROUPED_STACK_TOKEN)
         self._expanded_burst_ids.discard(stack.stack_id)
         self._on_photos_modified(f"✓ 已拆散连拍堆叠（释放 {stack.burst_count} 帧）")
 
@@ -4826,7 +4953,7 @@ class MainWindow(QMainWindow):
 
         if len(species_names) == 1:
             sp = species_names[0]
-            cur_cover = self.db.get_species_cover_photo_id(sp)
+            cur_cover = self.db.get_species_cover_photo_id(sp, aliases=self.taxonomy.aliases_for_cn(sp))
             is_cur = photo.photo_id is not None and cur_cover == photo.photo_id
             if is_cur:
                 act_crop = QAction(f"✂️ 调整「{sp}」图鉴封面裁切...", self)
@@ -4851,7 +4978,7 @@ class MainWindow(QMainWindow):
 
         cover_menu = menu.addMenu("🖼️ 设为图鉴封面")
         for sp in species_names:
-            cur_cover = self.db.get_species_cover_photo_id(sp)
+            cur_cover = self.db.get_species_cover_photo_id(sp, aliases=self.taxonomy.aliases_for_cn(sp))
             is_cur = photo.photo_id is not None and cur_cover == photo.photo_id
             if is_cur:
                 act_crop = QAction(f"✂️ 调整「{sp}」封面裁切...", self)
@@ -4901,7 +5028,8 @@ class MainWindow(QMainWindow):
                     thumbnail_dir=self.catalog.config.thumbnail_dir,
                 )
             if src_path is not None:
-                existing_info = self.db.get_species_cover_info(species_cn)
+                sp_aliases = self.taxonomy.aliases_for_cn(species_cn)
+                existing_info = self.db.get_species_cover_info(species_cn, aliases=sp_aliases)
                 init_crop = existing_info[1] if (existing_info is not None and existing_info[0] == pid) else None
                 taxon = self.taxonomy.lookup_by_cn(species_cn)
                 dlg = CoverCropDialog(
@@ -4916,7 +5044,7 @@ class MainWindow(QMainWindow):
                     return False
                 eff_crop = dlg.selected_crop()
 
-        self.db.set_species_cover(species_cn, pid, crop_rect=eff_crop)
+        self.db.set_species_cover(species_cn, pid, crop_rect=eff_crop, aliases=self.taxonomy.aliases_for_cn(species_cn))
         self.field_guide_view.invalidate_cache()
         if self.center_stack.currentIndex() == 2:
             self.field_guide_view.refresh()
@@ -4928,7 +5056,7 @@ class MainWindow(QMainWindow):
 
     def clear_field_guide_cover(self, species_cn: str) -> None:
         """Clear custom Field Guide cover for *species_cn* so it falls back to automatic selection."""
-        self.db.clear_species_cover(species_cn)
+        self.db.clear_species_cover(species_cn, aliases=self.taxonomy.aliases_for_cn(species_cn))
         self.field_guide_view.invalidate_cache()
         if self.center_stack.currentIndex() == 2:
             self.field_guide_view.refresh()
@@ -5807,6 +5935,20 @@ class MainWindow(QMainWindow):
             and self._pending_external_edit_sources
             and self.db.get_setting(AUTO_SYNC_EDITED_SETTING_KEY, "1") != "0"
         ):
+            import time as _time
+
+            now = _time.monotonic()
+            armed_at = float(getattr(self, "_pending_external_edit_armed_at", 0.0))
+            last_scan = float(getattr(self, "_pending_external_edit_last_scan", 0.0))
+            # Expire stale armed watch after 15 minutes so normal Alt-Tab never keeps scanning all day
+            if armed_at > 0.0 and (now - armed_at) > 900.0:
+                self._pending_external_edit_sources = []
+                self._pending_external_edit_preexisting = set()
+                return
+            # Debounce rapid activations (e.g. closing local dialogs)
+            if (now - last_scan) < 2.5:
+                return
+            self._pending_external_edit_last_scan = now
             QTimer.singleShot(300, lambda: self.sync_edited_derivatives_now(silent_if_none=True))
 
     def _shortcut_open_external_editor(self) -> None:
@@ -5924,9 +6066,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "启动外部软件失败", msg)
             return False
 
+        import time as _time
+
         self._pending_external_edit_sources = list(targets)
         self._pending_external_edit_preexisting = preexisting
         self._pending_external_editor_name = ed.name
+        self._pending_external_edit_armed_at = _time.monotonic()
+        self._pending_external_edit_last_scan = 0.0
         self._notify_toast(f"🎨 {msg}（导出精修成片后切回窗口将自动继承鸟种与地点）", duration_ms=3600)
         return True
 
@@ -5963,6 +6109,14 @@ class MainWindow(QMainWindow):
         if use_pending:
             for m in matches:
                 self._pending_external_edit_preexisting.add(os.path.normcase(os.path.abspath(m.edited_path)))
+            matched_src_ids = {m.source_photo_id for m in matches}
+            remaining_pending = [
+                p for p in self._pending_external_edit_sources
+                if p.photo_id is None or p.photo_id not in matched_src_ids
+            ]
+            self._pending_external_edit_sources = remaining_pending
+            if not remaining_pending:
+                self._pending_external_edit_preexisting = set()
         self._card_icon_cache.clear()
         self._placeholder_cache.clear()
         self.refresh_all()

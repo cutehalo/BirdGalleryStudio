@@ -24,6 +24,9 @@ from bird_gallery.stacking import DEFAULT_BURST_GAP_MS, build_gallery_stacks
 from bird_gallery.taxonomy import TaxonomyMapper
 
 
+_DETACHED_THREADS: set[QThread] = set()
+
+
 class WorkerTracker(QObject):
     """Keeps Python references to running QThreads until they naturally finish.
 
@@ -42,12 +45,41 @@ class WorkerTracker(QObject):
 
     def _cleanup(self, worker: QThread) -> None:
         self._active.discard(worker)
-        worker.deleteLater()
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
 
     def cancel_all(self) -> None:
         for w in list(self._active):
             if hasattr(w, "cancel"):
                 w.cancel()
+            try:
+                w.requestInterruption()
+            except RuntimeError:
+                pass
+
+    def shutdown(self, timeout_ms: int = 1200) -> None:
+        """Cancel, silence signals, wait briefly, and safely orphan any slow-blocking QThreads before dialog teardown."""
+        workers = list(self._active)
+        for w in workers:
+            try:
+                w.blockSignals(True)
+                if hasattr(w, "cancel"):
+                    w.cancel()
+                w.requestInterruption()
+            except RuntimeError:
+                self._active.discard(w)
+        for w in workers:
+            try:
+                if w.isRunning() and not w.wait(timeout_ms):
+                    # Detach so GC never destroys a live QThread while a blocking socket finishes
+                    w.setParent(None)
+                    _DETACHED_THREADS.add(w)
+                    w.finished.connect(lambda t=w: (_DETACHED_THREADS.discard(t), t.deleteLater()))
+            except RuntimeError:
+                pass
+            self._active.discard(w)
 
 
 def _pil_to_qimage_scaled(path: Path, box_size: int) -> QImage | None:
@@ -387,6 +419,7 @@ class ThumbnailStreamWorker(QThread):
         self.window_pad_after = max(0, int(window_pad_after))
         self.idle_exit_sec = max(0.05, float(idle_exit_sec))
         self._cancelled = False
+        self._accepting_tasks = True
         self._cond = threading.Condition()
         self._pending: dict[int, tuple[int, str, str | None]] = {t[0]: t for t in self.tasks}
         self._in_flight_rows: set[int] = set()
@@ -398,8 +431,10 @@ class ThumbnailStreamWorker(QThread):
         self._prio_start = max(0, vis_s - self.window_pad_before)
         self._prio_end = vis_e + self.window_pad_after
 
-    def set_priority_range(self, start_row: int, end_row: int) -> None:
+    def set_priority_range(self, start_row: int, end_row: int) -> bool:
         with self._cond:
+            if self._cancelled or not self._accepting_tasks:
+                return False
             vis_s = max(0, int(start_row))
             vis_e = max(vis_s, int(end_row))
             self._vis_start = vis_s
@@ -407,13 +442,17 @@ class ThumbnailStreamWorker(QThread):
             self._prio_start = max(0, vis_s - self.window_pad_before)
             self._prio_end = vis_e + self.window_pad_after
             self._cond.notify_all()
+            return True
 
-    def enqueue_tasks(self, new_tasks: list[tuple[int, str, str | None]]) -> None:
-        """Thread-safely append new or LRU-evicted rows without restarting the worker."""
-        if not new_tasks or self._cancelled:
-            return
+    def enqueue_tasks(self, new_tasks: list[tuple[int, str, str | None]]) -> bool:
+        """Thread-safely append new or LRU-evicted rows; returns False if the worker is shutting down."""
+        if not new_tasks:
+            with self._cond:
+                return not self._cancelled and self._accepting_tasks
         added = False
         with self._cond:
+            if self._cancelled or not self._accepting_tasks:
+                return False
             for t in new_tasks:
                 row = t[0]
                 if row not in self._pending and row not in self._in_flight_rows and row not in self._failed_rows:
@@ -421,10 +460,12 @@ class ThumbnailStreamWorker(QThread):
                     added = True
             if added:
                 self._cond.notify_all()
+            return True
 
     def cancel(self) -> None:
         with self._cond:
             self._cancelled = True
+            self._accepting_tasks = False
             self._cond.notify_all()
 
     def _cached_disk_thumb_path(self, source_file: str) -> Path:
@@ -515,79 +556,85 @@ class ThumbnailStreamWorker(QThread):
 
     def run(self) -> None:
         self.disk_cache_dir.mkdir(parents=True, exist_ok=True)
-        if self._cancelled:
-            return
         with self._cond:
-            if not self._pending:
+            if self._cancelled or not self._pending:
+                self._accepting_tasks = False
                 return
 
         max_workers = min(6, max(2, (os.cpu_count() or 4) // 2 + 1))
         batch: list[tuple[int, str, QImage]] = []
 
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            in_flight: dict = {}  # future -> (row_idx, file_path)
-            max_in_flight = max_workers * 2
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                in_flight: dict = {}  # future -> (row_idx, file_path)
+                max_in_flight = max_workers * 2
 
-            def _refill() -> None:
-                with self._cond:
-                    while len(in_flight) < max_in_flight and not self._cancelled:
-                        nxt = self._pop_next_task_locked()
-                        if nxt is None:
-                            break
-                        fut = pool.submit(self._decode_one, nxt)
-                        in_flight[fut] = (nxt[0], nxt[1])
+                def _refill() -> None:
+                    with self._cond:
+                        while len(in_flight) < max_in_flight and not self._cancelled:
+                            nxt = self._pop_next_task_locked()
+                            if nxt is None:
+                                break
+                            fut = pool.submit(self._decode_one, nxt)
+                            in_flight[fut] = (nxt[0], nxt[1])
 
-            while not self._cancelled:
-                _refill()
-                if not in_flight:
-                    if batch and not self._cancelled:
+                while not self._cancelled:
+                    _refill()
+                    if not in_flight:
+                        if batch and not self._cancelled:
+                            self.batch_ready.emit(self.request_id, batch)
+                            batch = []
+                        with self._cond:
+                            if self._cancelled:
+                                self._accepting_tasks = False
+                                break
+                            # Brief warm-pool grace window for continuous scrolling, then exit cleanly (0 idle threads!)
+                            prev_window = (self._vis_start, self._vis_end, len(self._pending))
+                            self._cond.wait(timeout=self.idle_exit_sec)
+                            if self._cancelled:
+                                self._accepting_tasks = False
+                                break
+                            cur_window = (self._vis_start, self._vis_end, len(self._pending))
+                            if cur_window == prev_window:
+                                self._accepting_tasks = False
+                                break
+                        continue
+
+                    done, _pending_futs = wait(list(in_flight.keys()), timeout=0.05, return_when=FIRST_COMPLETED)
+                    if done:
+                        finished_rows: list[int] = []
+                        newly_failed_rows: list[int] = []
+                        newly_failed_paths: list[str] = []
+                        for fut in done:
+                            meta = in_flight.pop(fut, None)
+                            res = fut.result()
+                            if meta is not None:
+                                row_i, fpath = meta
+                                finished_rows.append(row_i)
+                                if res is None and not self._cancelled:
+                                    newly_failed_rows.append(row_i)
+                                    newly_failed_paths.append(fpath)
+                            if res is not None:
+                                batch.append(res)
+                        if finished_rows:
+                            with self._cond:
+                                for row_i in finished_rows:
+                                    self._in_flight_rows.discard(row_i)
+                                for row_i in newly_failed_rows:
+                                    self._failed_rows.add(row_i)
+                        if newly_failed_paths and not self._cancelled:
+                            self.rows_failed.emit(self.request_id, newly_failed_paths)
+                    if len(batch) >= self.batch_size:
+                        if self._cancelled:
+                            return
                         self.batch_ready.emit(self.request_id, batch)
                         batch = []
-                    with self._cond:
-                        if self._cancelled or not self._pending:
-                            break
-                        # Brief warm-pool grace window for continuous scrolling, then exit cleanly (0 idle threads!)
-                        prev_window = (self._vis_start, self._vis_end, len(self._pending))
-                        self._cond.wait(timeout=self.idle_exit_sec)
-                        if self._cancelled:
-                            break
-                        cur_window = (self._vis_start, self._vis_end, len(self._pending))
-                        if cur_window == prev_window:
-                            break
-                    continue
 
-                done, _pending_futs = wait(list(in_flight.keys()), timeout=0.05, return_when=FIRST_COMPLETED)
-                if done:
-                    finished_rows: list[int] = []
-                    newly_failed_rows: list[int] = []
-                    newly_failed_paths: list[str] = []
-                    for fut in done:
-                        meta = in_flight.pop(fut, None)
-                        res = fut.result()
-                        if meta is not None:
-                            row_i, fpath = meta
-                            finished_rows.append(row_i)
-                            if res is None and not self._cancelled:
-                                newly_failed_rows.append(row_i)
-                                newly_failed_paths.append(fpath)
-                        if res is not None:
-                            batch.append(res)
-                    if finished_rows:
-                        with self._cond:
-                            for row_i in finished_rows:
-                                self._in_flight_rows.discard(row_i)
-                            for row_i in newly_failed_rows:
-                                self._failed_rows.add(row_i)
-                    if newly_failed_paths and not self._cancelled:
-                        self.rows_failed.emit(self.request_id, newly_failed_paths)
-                if len(batch) >= self.batch_size:
-                    if self._cancelled:
-                        return
-                    self.batch_ready.emit(self.request_id, batch)
-                    batch = []
-
-        if batch and not self._cancelled:
-            self.batch_ready.emit(self.request_id, batch)
+            if batch and not self._cancelled:
+                self.batch_ready.emit(self.request_id, batch)
+        finally:
+            with self._cond:
+                self._accepting_tasks = False
 
 
 class HighResPreviewWorker(QThread):

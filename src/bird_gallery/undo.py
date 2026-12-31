@@ -101,14 +101,39 @@ class UndoManager:
         )
         self._notify()
 
+    def prune_photo_ids(self, deleted_ids: list[int] | set[int]) -> None:
+        """Remove deleted photo IDs from queued undo snapshots so Ctrl+Z never runs no-op steps."""
+        dead = {int(pid) for pid in deleted_ids if pid is not None}
+        if not dead or not self._stack:
+            return
+        kept: list[UndoEntry] = []
+        changed = False
+        for entry in self._stack:
+            new_snap = {pid: st for pid, st in entry.before_snapshot.items() if pid not in dead}
+            new_pids = [pid for pid in entry.photo_ids if pid not in dead]
+            if len(new_snap) != len(entry.before_snapshot) or len(new_pids) != len(entry.photo_ids):
+                changed = True
+            if new_snap or entry.created_album_id is not None:
+                entry.before_snapshot = new_snap
+                entry.photo_ids = new_pids
+                kept.append(entry)
+            else:
+                changed = True
+        if changed:
+            self._stack = deque(kept, maxlen=self.max_steps)
+            self._notify()
+
     def undo(self) -> UndoEntry | None:
-        """Pop and restore the most recent operation. Returns the undone UndoEntry or None."""
-        if not self._stack:
-            return None
-        entry = self._stack.pop()
-        self.db.restore_photos_snapshot(
-            entry.before_snapshot,
-            delete_album_id=entry.created_album_id,
-        )
+        """Restore the most recent operation and pop it ONLY after DB rollback succeeds."""
+        while self._stack:
+            entry = self._stack[-1]
+            restored_ids = self.db.restore_photos_snapshot(
+                entry.before_snapshot,
+                delete_album_id=entry.created_album_id,
+            )
+            self._stack.pop()
+            if restored_ids or entry.created_album_id is not None:
+                self._notify()
+                return entry
         self._notify()
-        return entry
+        return None

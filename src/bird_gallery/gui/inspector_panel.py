@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from PIL import Image
@@ -219,6 +220,7 @@ class InspectorPanel(QScrollArea):
         self._session_ai_provider = None
         self._session_ai_saver = None
         self._ai_worker: _BirdTraceInferWorker | None = None
+        self._ai_workers: list[_BirdTraceInferWorker] = []
         self._stickers: StickerIconProvider | None = None
         self._last_modified_ids: list[int] = []
         self._last_modified_kind: str = ""
@@ -1355,7 +1357,7 @@ class InspectorPanel(QScrollArea):
         if self.ai_results_box.isVisible() and self._in_loupe_mode and self._ai_model_installed and self._selected_photos:
             self.trigger_ai_identify()
 
-    def trigger_ai_identify(self) -> None:
+    def trigger_ai_identify(self, *, force_exposure_boost: bool = False) -> None:
         """Run BirdTrace-FastViT-MA36 on the active Loupe photo (whole image or custom crop box)."""
         if not self._ai_model_installed:
             return
@@ -1375,7 +1377,7 @@ class InspectorPanel(QScrollArea):
         active_boost = (
             self._ai_exposure_boost
             if (
-                self._ai_exposure_sync
+                (self._ai_exposure_sync or force_exposure_boost)
                 and self._ai_exposure_boost is not None
                 and not self._ai_exposure_boost.is_identity
             )
@@ -1397,8 +1399,21 @@ class InspectorPanel(QScrollArea):
         )
         worker.finished_ok.connect(self._on_ai_infer_finished)
         worker.failed.connect(self._on_ai_infer_failed)
+        worker.finished.connect(lambda w=worker: self._ai_workers.remove(w) if w in self._ai_workers else None)
         self._ai_worker = worker
+        self._ai_workers.append(worker)
         worker.start()
+
+    def stop_background_workers(self) -> None:
+        """Drain active BirdTrace inference threads cleanly before window shutdown."""
+        self._ai_request_id += 1
+        for w in list(self._ai_workers):
+            try:
+                w.wait(1500)
+            except RuntimeError:
+                pass
+        self._ai_workers.clear()
+        self._ai_worker = None
 
     def _on_ai_infer_finished(self, req_id: int, photo_path: str, result: BirdTraceInferenceResult) -> None:
         if req_id != self._ai_request_id:
@@ -1952,6 +1967,7 @@ class InspectorPanel(QScrollArea):
         if not ids:
             return
         preview_names = [self.catalog.resolve_taxon(s).common_name_cn for s in species_inputs if s.strip()]
+        unlit_before = {cn for cn in preview_names if not self._is_species_already_lit(cn)}
         if preview_names:
             desc_lbl = " / ".join(preview_names[:3]) + (" 等" if len(preview_names) > 3 else "")
             desc = f"设置鸟种「{desc_lbl}」"
@@ -1977,6 +1993,14 @@ class InspectorPanel(QScrollArea):
         else:
             msg = f"✓ 已清除鸟种标签（{len(ids)} 张）"
         self._emit_photos_modified(msg, ids, "species_and_location" if filled_loc else "species")
+        if entries:
+            newly_lit = [e for e in entries if e.common_name_cn in unlit_before]
+            if newly_lit:
+                e0 = newly_lit[0]
+                self.lifer_unlocked.emit(
+                    self.catalog.taxonomy.display_name_for(e0.common_name_cn),
+                    e0.scientific_name,
+                )
 
     def _remove_single_species(self, species_cn: str) -> None:
         ids = self._ensure_selected_ids()
@@ -2254,15 +2278,6 @@ class InspectorPanel(QScrollArea):
         if self._current_ebird_loc_id:
             QDesktopServices.openUrl(QUrl(f"https://ebird.org/hotspot/{self._current_ebird_loc_id}"))
 
-    def _apply_notes(self) -> None:
-        ids = self._ensure_selected_ids()
-        if not ids:
-            return
-        with self.undo_manager.record(ids, "修改观鸟手记"):
-            self.catalog.db.batch_update_attributes(ids, notes=self.edit_notes.toPlainText())
-        msg = f"✓ 已保存备注（{len(ids)} 张）"
-        self._emit_photos_modified(msg, ids, "attr")
-
     def _rebuild_album_checkboxes(self, existing_photo_ids: list[int], total_selected: int = 0) -> None:
         self._updating_checks = True
         self._clear_layout(self.album_checks_layout)
@@ -2364,9 +2379,12 @@ class InspectorPanel(QScrollArea):
         path = Path(self._selected_photos[0].file_path)
         if not path.exists():
             return
-        if os.name == "nt":
-            subprocess.Popen(["explorer", f"/select,{path}"])
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", str(path)])
-        else:
-            subprocess.Popen(["xdg-open", str(path.parent)])
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", str(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent)])
+        except OSError:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))

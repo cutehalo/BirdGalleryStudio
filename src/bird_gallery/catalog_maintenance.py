@@ -59,20 +59,34 @@ def _volume_root_key(file_path: str | Path) -> str:
     parts = p.parts
     if sys.platform == "darwin" and len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
         return str(Path("/Volumes", parts[2]))
-    if len(parts) >= 3 and parts[0] == "/" and parts[1] in ("mnt", "media", "run"):
-        if parts[1] in ("media", "run") and len(parts) >= 4:
-            return str(Path("/", parts[1], parts[2], parts[3]))
-        return str(Path("/", parts[1], parts[2]))
+    if len(parts) >= 5 and parts[0] == "/" and parts[1] == "run" and parts[2] == "media":
+        return str(Path("/", "run", "media", parts[3], parts[4]))
+    if len(parts) >= 4 and parts[0] == "/" and parts[1] == "media":
+        return str(Path("/", "media", parts[2], parts[3]))
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "mnt":
+        return str(Path("/", "mnt", parts[2]))
     return "/"
 
 
 def is_volume_mounted(file_path: str | Path) -> bool:
     """Return True if the host drive/volume containing *file_path* is currently mounted/reachable."""
     root = _volume_root_key(file_path)
-    if not root:
+    if not root or root == "/":
         return True
     try:
-        return os.path.exists(root)
+        if os.name == "nt":
+            return os.path.exists(root)
+        if not os.path.exists(root):
+            return False
+        # On POSIX removable/external mount paths (/Volumes/*, /mnt/*, /media/*, /run/media/*),
+        # persistent empty mount-point directories still exist when offline; require actual mount.
+        if os.path.ismount(root):
+            return True
+        # Handle /media/<vol> (1-level mount) when _volume_root_key took /media/<user>/<vol>
+        parent = os.path.dirname(root)
+        if parent and parent != "/" and os.path.ismount(parent):
+            return True
+        return False
     except OSError:
         return False
 

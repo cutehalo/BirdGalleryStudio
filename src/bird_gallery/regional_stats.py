@@ -462,6 +462,13 @@ def build_regional_bird_stats(
         return None
 
     global_covers: dict[str, tuple[int | None, str | None, str | None, tuple[float, float, float, float] | None]] = {}
+    # Seed alias-resolved custom covers first so Zheng 4th <-> AviList switches preserve pinned covers & crops
+    for raw_cov_cn, cov_pid, cov_thumb, cov_fp, cov_crop in db.list_species_cover_records():
+        ctax = taxonomy.lookup_by_cn(raw_cov_cn)
+        canon_sp = ctax.common_name_cn if ctax is not None and ctax.common_name_cn else raw_cov_cn
+        if canon_sp not in global_covers or raw_cov_cn == canon_sp:
+            global_covers[canon_sp] = (cov_pid, cov_thumb, cov_fp or "", cov_crop)
+
     for r in photo_rows:
         raw_sp = str(r["species_cn"])
         raw_sci = str(r["scientific_name"] or "")

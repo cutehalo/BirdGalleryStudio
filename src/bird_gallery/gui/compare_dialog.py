@@ -467,6 +467,9 @@ class ComparePhotosDialog(QDialog):
         btn_del.setObjectName("SubtleActionBtn")
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_del.setToolTip("将此照片（含配对 RAW）移入系统回收站")
+        can_delete = self._on_delete_stack is not None
+        btn_del.setEnabled(can_delete)
+        btn_del.setVisible(can_delete)
         btn_del.clicked.connect(lambda _c=False, s=side: self._delete_side(s))
         hdr.addWidget(btn_del)
 
@@ -550,7 +553,7 @@ class ComparePhotosDialog(QDialog):
             btn_del.setEnabled(False)
             return
 
-        btn_del.setEnabled(True)
+        btn_del.setEnabled(self._on_delete_stack is not None)
         lbl_meta.setText(self._format_stack_meta(stack))
 
         path_str = stack.primary.file_path
@@ -696,15 +699,18 @@ class ComparePhotosDialog(QDialog):
         self._load_side("right", preserve_view=True)
         self._refresh_burst_labels()
 
-    def _release_handles(self) -> None:
+    def _release_handles(self, *, clear_cache: bool = False) -> None:
         for side in ("left", "right"):
             w = self._active_workers.get(side)
             if w is not None:
                 w.cancel()
+            self._active_workers[side] = None
         for w in list(self._tracker._active):
             if hasattr(w, "cancel"):
                 w.cancel()
             w.wait(1000)
+        if clear_cache:
+            self._ram_cache.clear()
 
     def _delete_side(self, side: str) -> None:
         stack = self._stack_for_side(side)
@@ -785,6 +791,10 @@ class ComparePhotosDialog(QDialog):
         self._load_side("right", preserve_view=True)
         self._refresh_burst_labels()
 
+    def done(self, result: int) -> None:
+        self._release_handles(clear_cache=True)
+        super().done(result)
+
     def closeEvent(self, event: QCloseEvent) -> None:
-        self._release_handles()
+        self._release_handles(clear_cache=True)
         super().closeEvent(event)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 from pathlib import Path
 
 
@@ -23,7 +24,7 @@ def resolve_app_data_dir() -> Path:
 
         if os.name == "nt":
             exe_dir = Path(sys.executable).resolve().parent
-            probe = exe_dir / ".write_probe_tmp"
+            probe = exe_dir / f".write_probe_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
             try:
                 probe.write_bytes(b"ok")
                 probe.unlink(missing_ok=True)

@@ -963,12 +963,16 @@ class NavigatorPanel(QWidget):
             self._start_sticker_prewarm(self._refresh_generation)
 
     def _start_sticker_prewarm(self, generation: int) -> None:
+        self._prewarm_target_gen = generation
         if self._sticker_prewarm_worker is not None and self._sticker_prewarm_worker.isRunning():
             return
         worker = _StickerAtlasPrewarmWorker(self._stickers, parent=self)
-        worker.atlas_ready.connect(lambda gen=generation: self._apply_deferred_species_stickers(gen))
+        worker.atlas_ready.connect(self._on_sticker_prewarm_ready)
         self._sticker_prewarm_worker = worker
         worker.start()
+
+    def _on_sticker_prewarm_ready(self) -> None:
+        self._apply_deferred_species_stickers(getattr(self, "_prewarm_target_gen", self._refresh_generation))
 
     def _apply_deferred_species_stickers(self, generation: int) -> None:
         if generation != self._refresh_generation or not self._pending_species_nodes:
@@ -1011,6 +1015,21 @@ class NavigatorPanel(QWidget):
             self.btn_import_current.setText(f"导入「{short_lbl}」到图库")
             self.btn_import_current.setToolTip(f"将目录「{path}」导入图库")
             self.disk_folder_selected.emit(path)
+
+    def clear_deleted_disk_folder(self, deleted_path: str) -> None:
+        """Clear active disk folder selection & import button if it points to or inside *deleted_path*."""
+        if not self._current_disk_path or not deleted_path:
+            return
+        norm_del = os.path.normcase(os.path.normpath(deleted_path))
+        prefix = norm_del if norm_del.endswith(os.sep) else norm_del + os.sep
+        norm_cur = os.path.normcase(os.path.normpath(self._current_disk_path))
+        if norm_cur == norm_del or norm_cur.startswith(prefix):
+            self._current_disk_path = ""
+            self.fs_tree.set_active_folder_path("")
+            self.edit_quick_path.clear()
+            self.btn_import_current.setEnabled(False)
+            self.btn_import_current.setText("导入当前目录到图库")
+            self.btn_import_current.setToolTip("请先在上方磁盘目录中选择一个文件夹")
 
     def _on_import_current_disk_folder(self) -> None:
         if self._current_disk_path:
@@ -1075,9 +1094,19 @@ class NavigatorPanel(QWidget):
         act_delete = QAction("🗑 删除相册（不删照片）", self)
 
         def _do_rename() -> None:
+            import sqlite3
+
             new_name, ok = QInputDialog.getText(self, "重命名相册", "新相册名称：")
             if ok and new_name.strip():
-                self.catalog.db.rename_album(album_id, new_name.strip())
+                try:
+                    self.catalog.db.rename_album(album_id, new_name.strip())
+                except sqlite3.IntegrityError:
+                    QMessageBox.warning(
+                        self,
+                        "相册名称已存在",
+                        f"已存在名为「{new_name.strip()}」的自定义相册，请换一个名称。",
+                    )
+                    return
                 self.refresh()
                 self.albums_changed.emit()
 

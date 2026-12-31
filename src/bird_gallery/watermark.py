@@ -173,20 +173,27 @@ def resolve_photo_species_texts(
         return ("", "")
 
     cn_list = [s for s in photo.all_species_cn if s and s != "未知鸟种"]
-    cn_title = " / ".join(cn_list)
+    disp_cn_parts: list[str] = []
     sci_parts: list[str] = []
 
     if taxonomy is not None and cn_list:
         for cn in cn_list:
             entry = taxonomy.lookup_by_cn(cn)
-            if entry is not None and entry.scientific_name:
-                sci_parts.append(entry.scientific_name)
+            if entry is not None:
+                disp_cn_parts.append(entry.common_name_cn or cn)
+                if entry.scientific_name:
+                    sci_parts.append(entry.scientific_name)
+            else:
+                disp_cn_parts.append(cn)
+    else:
+        disp_cn_parts = list(cn_list)
     if not sci_parts and photo.effective_scientific_name:
         sci_parts.append(photo.effective_scientific_name.strip())
 
-    # Deduplicate while preserving order
+    # Deduplicate while preserving order so CN title and Latin name stay aligned with active taxonomy
+    unique_cn = list(dict.fromkeys(s for s in disp_cn_parts if s))
     unique_sci = list(dict.fromkeys(s for s in sci_parts if s))
-    return (cn_title, " / ".join(unique_sci))
+    return (" / ".join(unique_cn), " / ".join(unique_sci))
 
 
 def _load_source_qimage(path: Path, *, max_edge: int) -> QImage:
@@ -410,8 +417,12 @@ def render_watermarked_qimage(
         )
         left_cursor_x += seal_size + max(10.0, footer_h * 0.13)
 
-    # Fallback title when photo has no species assigned yet
-    display_title = title_cn or (photo.file_name.rsplit(".", 1)[0] if not sci_name else "")
+    # Fallback to filename only when user wants a Chinese title on an unclassified photo (not when user unchecked both!)
+    display_title = title_cn or (
+        photo.file_name.rsplit(".", 1)[0]
+        if (options.show_species_cn and not sci_name)
+        else ""
+    )
     left_max_w = max(80.0, content_w * 0.50 - (left_cursor_x - content_left))
 
     if display_title and sci_name:

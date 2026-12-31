@@ -557,9 +557,20 @@ class PhotoRepositoryService:
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if plan.mode == "move":
+                    # Pre-check DB target path collision before touching files on disk
+                    if item.photo.photo_id is not None:
+                        conflict = self.db.get_photo_by_path(str(dst))
+                        if conflict is not None and conflict.photo_id != item.photo.photo_id:
+                            raise RuntimeError(f"目标路径已在图库索引中存在冲突：{dst.name}")
                     shutil.move(str(src), str(dst))
                     if item.photo.photo_id is not None:
-                        self.db.update_photo_file_path(item.photo.photo_id, dst)
+                        try:
+                            self.db.update_photo_file_path(item.photo.photo_id, dst)
+                        except Exception:
+                            # Roll back disk move if SQLite update fails so DB and filesystem never diverge
+                            if dst.exists() and not src.exists():
+                                shutil.move(str(dst), str(src))
+                            raise
                     report.moved_paths[str(src)] = str(dst)
                 else:
                     shutil.copy2(str(src), str(dst))
@@ -647,6 +658,6 @@ class PhotoRepositoryService:
                 report.failed += 1
                 report.errors.append((dst.name, str(exc)))
 
-        if report.restored > 0 or report.sidecar_restored > 0 or report.failed == 0:
+        if report.failed == 0:
             self.db.mark_repository_batch_undone(batch_id)
         return report

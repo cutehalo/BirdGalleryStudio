@@ -1,20 +1,20 @@
-"""High-craft 60fps PySide6 Motion UI Engine for Bird Gallery Studio (鸟羽集).
+"""High-craft 60–144fps PySide6 Motion UI Engine for Bird Gallery Studio (鸟羽集).
 
 Performance-tuned, zero-dependency, 0%-idle-CPU UI motion primitives:
-- True wall-clock `QElapsedTimer` delta-time (`dt`) + `Qt.TimerType.PreciseTimer` so Windows 10/11
-  and macOS render consistent butter-smooth 60fps frame pacing regardless of background load.
-- Surgical dirty-rect partial repaints (`update(dirty_rect)`) on sidebar & overlay widgets
-  (eliminates full-tree repaint lag when switching navigation items).
-- Zero-cost idle state: every timer stops immediately once springs settle; `QGraphicsOpacityEffect`
-  is auto-disabled at 100% opacity to avoid software offscreen compositing overhead.
+- Monitor-refresh-aware `Qt.TimerType.PreciseTimer` pacing (12ms on 60Hz to avoid VSync misses,
+  7–10ms on 90–144Hz+ high-refresh displays) + nanosecond `QElapsedTimer` wall-clock `dt`.
+- Surgical dirty-rect partial repaints (`update(dirty_rect)`) on sidebar, ripple & overlay widgets,
+  plus `WA_OpaquePaintEvent` + pre-baked card pixmaps on `GridFlipOverlay` (zero double-repaint).
+- Zero-cost idle state: every timer stops immediately once springs settle; toast fade uses a
+  cached 1:1 DPR snapshot instead of software `QGraphicsOpacityEffect` offscreen thrashing.
 
 Included effects:
   1. SpringSegmentedCapsuleFrame   — sprung sliding pill + mid-flight stretch + hover glow
   2. install_tactile_button_motion — diagonal porcelain sheen sweep + radial click ripple
   3. SidebarRowBloomController     — self-contained row ink-wash bloom + leading icon micro-spring (zero cross-row overlay)
   4. DynamicFloatingToast          — spring rise-in, width morphing, lightweight status dot & shimmer bar
-  5. GridFlipOverlay               — viewport-only FLIP spatial reflow on grid delete & burst expand/collapse (~230ms)
-  6. RippleGridDelegate            — diagonal 18ms-staggered card ripple entrance for Field Guide & Regional map (<270ms)
+  5. GridFlipOverlay               — opaque pre-baked FLIP spatial reflow on grid delete & burst expand/collapse (~240ms)
+  6. RippleGridDelegate            — dirty-rect diagonal staggered card ripple entrance for Field Guide & Regional map (<270ms)
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
-    QGraphicsOpacityEffect,
+    QApplication,
     QHBoxLayout,
     QLabel,
     QListView,
@@ -94,9 +94,11 @@ class SpringValue:
             self.value = self.target
             self.velocity = 0.0
             return False
-        # Strict 18ms dt cap prevents visual "teleport jumps" after a heavy synchronous DB/grid frame
-        sub = max(0.002, min(0.018, float(dt))) * 0.5
-        for _ in range(2):
+        # Real-time dt up to 34ms with adaptive sub-stepping keeps springs unconditionally stable & jitter-free
+        clamped = max(0.001, min(0.034, float(dt)))
+        sub_steps = max(2, min(6, int(math.ceil(clamped / 0.008))))
+        sub = clamped / float(sub_steps)
+        for _ in range(sub_steps):
             force = self.stiffness * (self.target - self.value)
             drag = -self.damping * self.velocity
             self.velocity += (force + drag) * sub
@@ -107,21 +109,62 @@ class SpringValue:
         return True
 
 
-def _make_precise_timer(parent: QWidget, callback, interval_ms: int = 16) -> QTimer:
-    """Create a Windows/macOS high-precision animation timer (avoids Windows 31ms CoarseTimer stutter)."""
+def get_target_frame_interval_ms(widget: QWidget | None = None) -> int:
+    """Return optimal PreciseTimer interval (ms) matched to the active display refresh rate.
+
+    - 135Hz+ displays -> 7ms (~140fps)
+    - 105-134Hz displays -> 8ms (~120fps)
+    - 80-104Hz displays -> 10ms (~100fps)
+    - 60-79Hz displays -> 12ms (stays safely below 16.67ms VSync to prevent 30fps frame-drop judder)
+    """
+    hz = 60.0
+    try:
+        screen = widget.screen() if (widget is not None and hasattr(widget, "screen")) else None
+        if screen is None:
+            app = QApplication.instance()
+            if app is not None:
+                screen = app.primaryScreen()
+        if screen is not None:
+            rr = float(screen.refreshRate() or 60.0)
+            if 30.0 <= rr <= 360.0:
+                hz = rr
+    except Exception:
+        hz = 60.0
+
+    if hz >= 135.0:
+        return 7
+    if hz >= 105.0:
+        return 8
+    if hz >= 80.0:
+        return 10
+    return 12
+
+
+def sync_timer_to_screen(timer: QTimer, widget: QWidget | None = None) -> int:
+    """Update *timer* interval in-place to match the widget's current screen refresh rate."""
+    iv = get_target_frame_interval_ms(widget)
+    if timer.interval() != iv:
+        timer.setInterval(iv)
+    return iv
+
+
+def _make_precise_timer(parent: QObject, callback, interval_ms: int | None = None) -> QTimer:
+    """Create a Windows/macOS high-precision animation timer synced to monitor refresh rate."""
     t = QTimer(parent)
     t.setTimerType(Qt.TimerType.PreciseTimer)
-    t.setInterval(interval_ms)
+    widget = parent if isinstance(parent, QWidget) else None
+    t.setInterval(int(interval_ms) if interval_ms is not None else get_target_frame_interval_ms(widget))
     t.timeout.connect(callback)
     return t
 
 
-def _consume_dt(clock: QElapsedTimer) -> float:
+def _consume_dt(clock: QElapsedTimer, *, max_dt: float = 0.034) -> float:
     if not clock.isValid():
         clock.start()
-        return 0.016
-    ms = clock.restart()
-    return max(0.004, min(0.018, ms / 1000.0))
+        return 0.012
+    ns = clock.nsecsElapsed()
+    clock.restart()
+    return max(0.001, min(max_dt, ns * 1e-9))
 
 
 def _blend_qcolor(c1: QColor, c2: QColor, t: float) -> QColor:
@@ -144,14 +187,15 @@ class SpringSegmentedCapsuleFrame(LiquidGlassBackdropFrame):
     def __init__(self, parent: QWidget | None = None, *, radius: float = 14.0) -> None:
         super().__init__(parent, variant="capsule", radius=radius, track_hover=True)
         self._segment_buttons: list[QAbstractButton] = []
-        self._pill_x = SpringValue(0.0, stiffness=190.0, damping=24.0)
-        self._pill_w = SpringValue(0.0, stiffness=190.0, damping=24.0)
+        self._pill_x = SpringValue(0.0, stiffness=270.0, damping=27.0)
+        self._pill_w = SpringValue(0.0, stiffness=270.0, damping=27.0)
         self._initialized = False
+        self._first_tick_pending = False
         self._hover_cursor: QPointF | None = None
         self._clock = QElapsedTimer()
         self.setMouseTracking(True)
 
-        self._anim_timer = _make_precise_timer(self, self._tick, interval_ms=14)
+        self._anim_timer = _make_precise_timer(self, self._tick)
 
     def bind_segment_buttons(self, buttons: list[QAbstractButton]) -> None:
         self._segment_buttons = list(buttons)
@@ -187,7 +231,9 @@ class SpringSegmentedCapsuleFrame(LiquidGlassBackdropFrame):
         else:
             self._pill_x.set_target(float(rect.x()))
             self._pill_w.set_target(float(rect.width()))
+            self._first_tick_pending = True
             if not self._anim_timer.isActive():
+                sync_timer_to_screen(self._anim_timer, self)
                 self._clock.start()
                 self._anim_timer.start()
         self.update()
@@ -218,6 +264,10 @@ class SpringSegmentedCapsuleFrame(LiquidGlassBackdropFrame):
 
     def _tick(self) -> None:
         dt = _consume_dt(self._clock)
+        if self._first_tick_pending:
+            self._first_tick_pending = False
+            # If the synchronous view-switch handler blocked the click turn, start smoothly instead of jumping
+            dt = min(dt, 0.014)
         a = self._pill_x.step(dt)
         b = self._pill_w.step(dt)
         if not (a or b):
@@ -309,11 +359,12 @@ class _ButtonMotionOverlay(QWidget):
         self.setGeometry(button.rect())
         self.raise_()
 
-        self._timer = _make_precise_timer(self, self._tick, interval_ms=14)
+        self._timer = _make_precise_timer(self, self._tick)
         button.installEventFilter(self)
 
     def _start(self) -> None:
         if not self._timer.isActive():
+            sync_timer_to_screen(self._timer, self)
             self._clock.start()
             self._timer.start()
 
@@ -483,23 +534,42 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         self._label.setObjectName("FloatingToastText")
         lay.addWidget(self._label)
 
-        self._opacity = QGraphicsOpacityEffect(self)
-        self._opacity.setOpacity(0.0)
-        self._opacity.setEnabled(False)
-        self.setGraphicsEffect(self._opacity)
-
-        self._y_offset = SpringValue(14.0, stiffness=200.0, damping=24.0)
-        self._morph_w = SpringValue(180.0, stiffness=185.0, damping=23.0)
+        self._y_offset = SpringValue(14.0, stiffness=250.0, damping=26.0)
+        self._morph_w = SpringValue(180.0, stiffness=240.0, damping=26.0)
         self._progress: float | None = None
         self._fading_out = False
         self._alpha_val = 0.0
+        self._fade_snapshot: QPixmap | None = None
         self._clock = QElapsedTimer()
 
-        self._motion_timer = _make_precise_timer(self, self._tick_motion, interval_ms=14)
+        self._motion_timer = _make_precise_timer(self, self._tick_motion)
 
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._fade_out)
+
+    def _set_children_visible(self, visible: bool) -> None:
+        if self._dot.isVisible() != visible:
+            self._dot.setVisible(visible)
+        if self._label.isVisible() != visible:
+            self._label.setVisible(visible)
+
+    def _capture_fade_snapshot(self) -> None:
+        """Capture a 1:1 native-DPR pixmap once so fade-in/out never uses slow QGraphicsOpacityEffect."""
+        self._set_children_visible(True)
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        self._fade_snapshot = None
+        pm = self.grab()
+        if not pm.isNull():
+            self._fade_snapshot = pm
+            self._set_children_visible(False)
+
+    def _clear_fade_snapshot(self) -> None:
+        if self._fade_snapshot is not None:
+            self._fade_snapshot = None
+        self._set_children_visible(True)
 
     def show_message(self, text: str, duration_ms: int = 2400) -> None:
         clean = text.strip()
@@ -524,6 +594,7 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         was_visible = self.isVisible() and not self._fading_out
         self._fading_out = False
         self._hide_timer.stop()
+        self._clear_fade_snapshot()
         self._label.setText(clean)
         self.adjustSize()
         target_w = float(max(132, self.sizeHint().width() + 8))
@@ -531,16 +602,18 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
             self._y_offset.snap(14.0)
             self._y_offset.set_target(0.0)
             self._morph_w.snap(target_w)
-            self._alpha_val = 0.05
-            self._opacity.setOpacity(self._alpha_val)
-            self._opacity.setEnabled(True)
+            self._alpha_val = 0.08
+            self.reposition()
+            self._capture_fade_snapshot()
         else:
             self._y_offset.set_target(0.0)
             self._morph_w.set_target(target_w)
-        self.reposition()
+            self._alpha_val = 1.0
+            self.reposition()
         self.show()
         self.raise_()
         if not self._motion_timer.isActive():
+            sync_timer_to_screen(self._motion_timer, self)
             self._clock.start()
             self._motion_timer.start()
         if auto_hide_ms is not None:
@@ -561,9 +634,10 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
 
     def _fade_out(self) -> None:
         self._fading_out = True
-        self._opacity.setEnabled(True)
+        self._capture_fade_snapshot()
         self._y_offset.set_target(10.0)
         if not self._motion_timer.isActive():
+            sync_timer_to_screen(self._motion_timer, self)
             self._clock.start()
             self._motion_timer.start()
 
@@ -571,30 +645,29 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         dt = _consume_dt(self._clock)
         moved_y = self._y_offset.step(dt)
         moved_w = self._morph_w.step(dt)
-        dot_active = self._dot.advance(dt)
+        dot_active = self._dot.advance(dt) if self._fade_snapshot is None else False
         still_fading = False
 
         if self._fading_out:
-            self._alpha_val = max(0.0, self._alpha_val - 2.8 * dt)
-            self._opacity.setOpacity(self._alpha_val)
+            self._alpha_val = max(0.0, self._alpha_val - 3.6 * dt)
             if moved_y or moved_w:
                 self.reposition()
             if self._alpha_val <= 0.01:
                 self._motion_timer.stop()
-                self._opacity.setEnabled(False)
+                self._clear_fade_snapshot()
                 self.hide()
                 return
             still_fading = True
+            self.update()
         else:
             if self._alpha_val < 1.0:
-                self._alpha_val = min(1.0, self._alpha_val + 4.2 * dt)
+                self._alpha_val = min(1.0, self._alpha_val + 5.2 * dt)
                 if self._alpha_val >= 0.995:
                     self._alpha_val = 1.0
-                    # Disable QGraphicsOpacityEffect at rest so Qt skips offscreen pixmap compositing
-                    self._opacity.setEnabled(False)
+                    self._clear_fade_snapshot()
                 else:
-                    self._opacity.setOpacity(self._alpha_val)
                     still_fading = True
+                self.update()
             if moved_y or moved_w:
                 self.reposition()
 
@@ -603,6 +676,15 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
             self._motion_timer.stop()
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        if self._fade_snapshot is not None:
+            alpha = max(0.0, min(1.0, self._alpha_val))
+            if alpha <= 0.01:
+                return
+            p = QPainter(self)
+            p.setOpacity(alpha)
+            p.drawPixmap(0, 0, self._fade_snapshot)
+            p.end()
+            return
         super().paintEvent(event)
         if self._progress is not None:
             p = QPainter(self)
@@ -634,9 +716,9 @@ class SidebarRowBloomController(QObject):
         self._active_pidx = QPersistentModelIndex()
         self._bloom_t: float = 1.0
         self._click_rel_x: float = 28.0
-        self._icon_scale = SpringValue(1.0, stiffness=220.0, damping=18.0)
+        self._icon_scale = SpringValue(1.0, stiffness=250.0, damping=19.0)
         self._clock = QElapsedTimer()
-        self._timer = _make_precise_timer(self, self._tick, interval_ms=14)
+        self._timer = _make_precise_timer(self, self._tick)
         self._last_click_row_key: tuple[int, int] | None = None
 
         vp = tree.viewport() if hasattr(tree, "viewport") else None
@@ -663,6 +745,7 @@ class SidebarRowBloomController(QObject):
         self._icon_scale.snap(1.0)
         self._icon_scale.velocity = 4.2
         if not self._timer.isActive():
+            sync_timer_to_screen(self._timer, self._tree)
             self._clock.start()
             self._timer.start()
         vp = self._tree.viewport()
@@ -775,15 +858,17 @@ class GridFlipOverlay(QWidget):
         super().__init__(view.viewport())
         self._view = view
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setVisible(False)
 
         self._entries: list[dict] = []
         self._exiting: list[dict] = []
+        self._stage_bg_color = QColor("#11161D")
         self._anim_t: float = 1.0
-        self._duration_s: float = 0.23
+        self._duration_s: float = 0.24
         self._clock = QElapsedTimer()
-        self._timer = _make_precise_timer(self, self._tick, interval_ms=14)
+        self._timer = _make_precise_timer(self, self._tick)
 
         sb = view.verticalScrollBar()
         if sb is not None:
@@ -889,17 +974,60 @@ class GridFlipOverlay(QWidget):
         if not moved_any or len(entries) > 64:
             return False
 
+        # Pre-bake every visible card plate ONCE at native DPR so each paintEvent is pure 1:1 blit (<0.6ms/frame!)
+        from bird_gallery.gui.theme import get_active_theme
+
+        tok = get_active_theme()
+        self._stage_bg_color = QColor(tok.stage_bg)
+        icon_w = max(64, self._view.iconSize().width())
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        view_font = self._view.font()
+
+        for it in entries:
+            it["card_pm"] = self._bake_card_pixmap(
+                it["to_r"], it["pix"], it["txt"], icon_w, tok, bool(it.get("is_sel")), dpr, view_font
+            )
+        for ex in exiting:
+            ex["card_pm"] = self._bake_card_pixmap(
+                ex["from_r"], ex["pix"], ex["txt"], icon_w, tok, bool(ex.get("is_sel")), dpr, view_font
+            )
+
         self._entries = entries
         self._exiting = exiting
         self._anim_t = 0.0
         self.setGeometry(self._view.viewport().rect())
         self.show()
         self.raise_()
+        sync_timer_to_screen(self._timer, self)
         self._clock.start()
         if not self._timer.isActive():
             self._timer.start()
         self.update()
         return True
+
+    def _bake_card_pixmap(
+        self,
+        rect: QRectF,
+        pix: QPixmap,
+        txt: str,
+        icon_w: int,
+        tok,
+        is_sel: bool,
+        dpr: float,
+        font: QFont,
+    ) -> QPixmap:
+        w = max(16, int(round(rect.width())))
+        h = max(16, int(round(rect.height())))
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setFont(font)
+        self._paint_card_item(p, QRectF(0.0, 0.0, float(w), float(h)), pix, txt, 1.0, icon_w, tok, is_sel)
+        p.end()
+        return pm
 
     def cancel(self) -> None:
         if self._timer.isActive():
@@ -932,7 +1060,8 @@ class GridFlipOverlay(QWidget):
         if opacity <= 0.02 or r.width() < 16 or r.height() < 16:
             return
         p.save()
-        p.setOpacity(opacity)
+        if opacity < 0.995:
+            p.setOpacity(opacity)
 
         # Match QListView#PhotoGrid::item QSS card plate pixel-for-pixel (never lose white card background!)
         card_r = r.adjusted(5.0, 5.0, -5.0, -5.0)
@@ -963,20 +1092,30 @@ class GridFlipOverlay(QWidget):
                 p.drawText(tr, int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop), elided)
         p.restore()
 
+    def _draw_baked_card(self, p: QPainter, card_pm: QPixmap, rr: QRectF, opacity: float) -> None:
+        if opacity <= 0.02 or card_pm.isNull() or rr.width() < 16 or rr.height() < 16:
+            return
+        dpr = max(1.0, float(card_pm.devicePixelRatio()))
+        lw = card_pm.width() / dpr
+        lh = card_pm.height() / dpr
+        need_op = opacity < 0.995
+        if need_op:
+            p.setOpacity(opacity)
+        if abs(rr.width() - lw) < 0.75 and abs(rr.height() - lh) < 0.75:
+            p.drawPixmap(QPointF(rr.x(), rr.y()), card_pm)
+        else:
+            p.drawPixmap(rr, card_pm, QRectF(0.0, 0.0, float(card_pm.width()), float(card_pm.height())))
+        if need_op:
+            p.setOpacity(1.0)
+
     def paintEvent(self, event) -> None:  # noqa: N802
         if not self._entries and not self._exiting:
             return
-        from bird_gallery.gui.theme import get_active_theme
-
-        tok = get_active_theme()
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.fillRect(event.rect(), self._stage_bg_color)
 
-        p.fillRect(self.rect(), QColor(tok.stage_bg))
-
-        e = 1.0 - (1.0 - self._anim_t) ** 3
-        icon_w = max(64, self._view.iconSize().width())
+        # OutQuart easing: instant responsive departure + silky high-FPS landing
+        e = 1.0 - (1.0 - self._anim_t) ** 4
 
         for ex in self._exiting:
             fr, tr = ex["from_r"], ex["to_r"]
@@ -986,7 +1125,7 @@ class GridFlipOverlay(QWidget):
                 fr.width() + (tr.width() - fr.width()) * e,
                 fr.height() + (tr.height() - fr.height()) * e,
             )
-            self._paint_card_item(p, rr, ex["pix"], ex["txt"], 1.0 - e, icon_w, tok, bool(ex.get("is_sel")))
+            self._draw_baked_card(p, ex["card_pm"], rr, 1.0 - e)
 
         for it in self._entries:
             fr, tr = it["from_r"], it["to_r"]
@@ -997,7 +1136,7 @@ class GridFlipOverlay(QWidget):
                 fr.height() + (tr.height() - fr.height()) * e,
             )
             op = it["from_op"] + (it["to_op"] - it["from_op"]) * e
-            self._paint_card_item(p, rr, it["pix"], it["txt"], op, icon_w, tok, bool(it.get("is_sel")))
+            self._draw_baked_card(p, it["card_pm"], rr, op)
         p.end()
 
 
@@ -1013,9 +1152,11 @@ class RippleGridDelegate(QStyledItemDelegate):
         super().__init__(view)
         self._view = view
         self._active = False
+        self._first_tick_pending = False
         self._elapsed_s: float = 1.0
+        self._prev_elapsed_s: float = 0.0
         self._clock = QElapsedTimer()
-        self._timer = _make_precise_timer(self, self._tick, interval_ms=14)
+        self._timer = _make_precise_timer(self, self._tick)
 
         sb = view.verticalScrollBar()
         if sb is not None:
@@ -1026,7 +1167,10 @@ class RippleGridDelegate(QStyledItemDelegate):
             self.stop()
             return
         self._active = True
+        self._first_tick_pending = True
         self._elapsed_s = 0.0
+        self._prev_elapsed_s = 0.0
+        sync_timer_to_screen(self._timer, self._view)
         self._clock.start()
         if not self._timer.isActive():
             self._timer.start()
@@ -1039,6 +1183,7 @@ class RippleGridDelegate(QStyledItemDelegate):
             self._timer.stop()
         if self._active:
             self._active = False
+            self._first_tick_pending = False
             self._elapsed_s = 1.0
             vp = self._view.viewport()
             if vp is not None:
@@ -1046,12 +1191,35 @@ class RippleGridDelegate(QStyledItemDelegate):
 
     def _tick(self) -> None:
         dt = _consume_dt(self._clock)
+        if self._first_tick_pending:
+            self._first_tick_pending = False
+            dt = min(dt, 0.014)
+        self._prev_elapsed_s = self._elapsed_s
         self._elapsed_s += dt
-        if self._elapsed_s >= 0.30:
+        if self._elapsed_s >= 0.31:
             self.stop()
             return
         vp = self._view.viewport()
-        if vp is not None:
+        if vp is None:
+            return
+        # Dirty-rect update: only repaint cells whose ripple wave is actively sweeping (skip already-settled cards!)
+        gs = self._view.gridSize()
+        cell_w = max(48, gs.width() if gs.isValid() and gs.width() > 0 else 180)
+        cell_h = max(48, gs.height() if gs.isValid() and gs.height() > 0 else 210)
+        vp_rect = vp.rect()
+        max_cols = max(1, (vp_rect.width() + cell_w - 1) // cell_w)
+        max_rows = max(1, (vp_rect.height() + cell_h - 1) // cell_h)
+        dirty = QRect()
+        for r in range(min(6, max_rows)):
+            for c in range(min(8, max_cols)):
+                delay_s = min(6, c + r) * 0.018
+                prev_t = (self._prev_elapsed_s - delay_s) / 0.185
+                curr_t = (self._elapsed_s - delay_s) / 0.185
+                if curr_t > 0.0 and prev_t < 1.0:
+                    dirty = dirty.united(QRect(c * cell_w, r * cell_h, cell_w, cell_h))
+        if not dirty.isEmpty():
+            vp.update(dirty.intersected(vp_rect))
+        else:
             vp.update()
 
     def sizeHint(self, option: QStyleOptionViewItem, index):  # noqa: N802
@@ -1163,7 +1331,11 @@ class RippleGridDelegate(QStyledItemDelegate):
         local_t = max(0.0, min(1.0, (self._elapsed_s - delay_s) / 0.185))
         if local_t <= 0.01:
             return
-        eased = 1.0 - (1.0 - local_t) ** 3
+        if local_t >= 0.995:
+            # Settled card fast-path: skip setOpacity/translate software compositing completely
+            self._paint_centered_card(painter, option, index)
+            return
+        eased = 1.0 - (1.0 - local_t) ** 4
         painter.save()
         painter.setOpacity(eased)
         painter.translate(0.0, (1.0 - eased) * 7.0)

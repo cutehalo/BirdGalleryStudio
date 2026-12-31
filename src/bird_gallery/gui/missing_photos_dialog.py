@@ -195,9 +195,14 @@ class MissingPhotosCleanupDialog(QDialog):
 
     def _stop_worker(self) -> None:
         if self._worker is not None:
+            self._worker.blockSignals(True)
             self._worker.cancel()
             self._worker.wait(1500)
             self._worker = None
+
+    def done(self, result: int) -> None:
+        self._stop_worker()
+        super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._stop_worker()

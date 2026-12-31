@@ -324,7 +324,6 @@ class FocusBatchDetectWorker(QThread):
         except Exception as exc:
             if not self._cancel.is_set():
                 self.failed.emit(str(exc))
-            else:
-                cancelled = True
-        finally:
-            self.finished_run.emit(bound_total, round(time.perf_counter() - t0, 2), cancelled)
+                return
+            cancelled = True
+        self.finished_run.emit(bound_total, round(time.perf_counter() - t0, 2), cancelled)

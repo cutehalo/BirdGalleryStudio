@@ -353,7 +353,7 @@ class GalleryDatabase:
     def init_schema(self) -> None:
         with self.connect() as conn:
             ver_row = conn.execute("PRAGMA user_version").fetchone()
-            if ver_row is not None and int(ver_row[0]) == self.CURRENT_SCHEMA_VERSION:
+            if ver_row is not None and int(ver_row[0]) >= self.CURRENT_SCHEMA_VERSION:
                 return
             # Safely migrate older tables before creating indexes
             def _ensure_cols(table: str, cols: list[tuple[str, str]]) -> bool:
@@ -548,8 +548,9 @@ class GalleryDatabase:
 
         existing = conn.execute(
             "SELECT id, manual_date, location_name, location_province, location_city, ebird_loc_id, "
-            "review_status, manual_scientific_name, "
-            "manual_common_name_cn, rating, pick_flag, is_rejected, notes "
+            "review_status, manual_scientific_name, manual_common_name_cn, "
+            "has_bird, primary_common_name_cn, primary_scientific_name, "
+            "rating, pick_flag, is_rejected, notes "
             "FROM photos WHERE file_path = ?",
             (photo.file_path,),
         ).fetchone()
@@ -655,25 +656,42 @@ class GalleryDatabase:
             effective_ebird = existing["ebird_loc_id"] or photo.ebird_loc_id
             keep_has_bird = int(
                 photo.has_bird
+                or bool(existing["has_bird"])
                 or bool(existing["manual_common_name_cn"])
                 or bool(existing["manual_scientific_name"])
+                or bool(existing["primary_common_name_cn"])
+                or bool(existing["primary_scientific_name"])
             )
 
             conn.execute(
                 """
                 UPDATE photos SET
-                    folder_path = ?, file_name = ?, file_ext = ?, file_size = ?, file_mtime = ?, file_hash = ?,
-                    is_raw = ?, width = ?, height = ?, thumbnail_path = ?,
-                    taken_at = ?, taken_at_ms = COALESCE(?, taken_at_ms), taken_date = ?,
-                    camera_make = ?, camera_model = ?, lens_model = ?,
-                    focal_length_mm = ?, aperture = ?, shutter_speed = ?, iso = ?,
+                    folder_path = ?, file_name = ?, file_ext = ?, file_size = ?, file_mtime = ?,
+                    file_hash = COALESCE(NULLIF(?, ''), file_hash),
+                    is_raw = ?,
+                    width = CASE WHEN ? > 0 THEN ? ELSE width END,
+                    height = CASE WHEN ? > 0 THEN ? ELSE height END,
+                    thumbnail_path = COALESCE(NULLIF(?, ''), thumbnail_path),
+                    taken_at = COALESCE(NULLIF(?, ''), taken_at),
+                    taken_at_ms = COALESCE(?, taken_at_ms),
+                    taken_date = ?,
+                    camera_make = COALESCE(NULLIF(?, ''), camera_make),
+                    camera_model = COALESCE(NULLIF(?, ''), camera_model),
+                    lens_model = COALESCE(NULLIF(?, ''), lens_model),
+                    focal_length_mm = COALESCE(?, focal_length_mm),
+                    aperture = COALESCE(?, aperture),
+                    shutter_speed = COALESCE(NULLIF(?, ''), shutter_speed),
+                    iso = COALESCE(?, iso),
                     gps_lat = COALESCE(?, gps_lat), gps_lon = COALESCE(?, gps_lon),
                     burst_group_id = COALESCE(?, burst_group_id),
                     burst_seq = COALESCE(?, burst_seq),
                     release_mode = COALESCE(?, release_mode),
                     burst_exif_scanned = CASE WHEN ? != 0 THEN 1 ELSE burst_exif_scanned END,
                     location_name = ?, location_province = ?, location_city = ?, ebird_loc_id = ?,
-                    has_bird = ?, bird_count = ?, is_blurry = ?, best_sharpness = ?,
+                    has_bird = ?,
+                    bird_count = CASE WHEN ? > 0 THEN ? ELSE bird_count END,
+                    is_blurry = CASE WHEN ? != 0 OR ? > 0 THEN ? ELSE is_blurry END,
+                    best_sharpness = CASE WHEN ? > 0 THEN ? ELSE best_sharpness END,
                     primary_scientific_name = CASE WHEN ? != '' THEN ? ELSE primary_scientific_name END,
                     primary_common_name_cn = CASE WHEN ? != '' THEN ? ELSE primary_common_name_cn END,
                     primary_common_name_en = CASE WHEN ? != '' THEN ? ELSE primary_common_name_en END,
@@ -692,6 +710,8 @@ class GalleryDatabase:
                     photo.file_hash,
                     int(photo.is_raw),
                     photo.width,
+                    photo.width,
+                    photo.height,
                     photo.height,
                     photo.thumbnail_path,
                     photo.exif.taken_at,
@@ -716,7 +736,11 @@ class GalleryDatabase:
                     effective_ebird,
                     keep_has_bird,
                     photo.bird_count,
+                    photo.bird_count,
                     int(photo.is_blurry),
+                    photo.best_sharpness,
+                    int(photo.is_blurry),
+                    photo.best_sharpness,
                     photo.best_sharpness,
                     photo.primary_scientific_name,
                     photo.primary_scientific_name,
@@ -1013,27 +1037,38 @@ class GalleryDatabase:
                 "NULLIF(manual_scientific_name, ''), NULLIF(primary_scientific_name, '')) IS NULL"
             )
 
+        def _escape_like_prefix(raw_prefix: str) -> str:
+            return raw_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
         if query.folder_path:
             norm_folder = str(Path(query.folder_path).resolve())
             if query.include_subfolders:
                 sep = os.sep
                 prefix = norm_folder if norm_folder.endswith(sep) else norm_folder + sep
-                clauses.append("(folder_path = ? OR folder_path LIKE ?)")
-                params.extend([norm_folder, prefix + "%"])
+                if os.name == "nt":
+                    clauses.append("(LOWER(folder_path) = ? OR LOWER(folder_path) LIKE ? ESCAPE '\\')")
+                    params.extend([norm_folder.lower(), _escape_like_prefix(prefix.lower())])
+                else:
+                    clauses.append("(folder_path = ? OR folder_path LIKE ? ESCAPE '\\')")
+                    params.extend([norm_folder, _escape_like_prefix(prefix)])
             else:
-                clauses.append("folder_path = ?")
-                params.append(norm_folder)
+                if os.name == "nt":
+                    clauses.append("LOWER(folder_path) = ?")
+                    params.append(norm_folder.lower())
+                else:
+                    clauses.append("folder_path = ?")
+                    params.append(norm_folder)
 
         if query.exclude_folder_prefix:
             norm_excl = str(Path(query.exclude_folder_prefix).expanduser().resolve())
             sep = os.sep
             excl_prefix = norm_excl if norm_excl.endswith(sep) else norm_excl + sep
             if os.name == "nt":
-                clauses.append("NOT (LOWER(folder_path) = ? OR LOWER(folder_path) LIKE ?)")
-                params.extend([norm_excl.lower(), excl_prefix.lower() + "%"])
+                clauses.append("NOT (LOWER(folder_path) = ? OR LOWER(folder_path) LIKE ? ESCAPE '\\')")
+                params.extend([norm_excl.lower(), _escape_like_prefix(excl_prefix.lower())])
             else:
-                clauses.append("NOT (folder_path = ? OR folder_path LIKE ?)")
-                params.extend([norm_excl, excl_prefix + "%"])
+                clauses.append("NOT (folder_path = ? OR folder_path LIKE ? ESCAPE '\\')")
+                params.extend([norm_excl, _escape_like_prefix(excl_prefix)])
 
         if query.album_id is not None:
             clauses.append("id IN (SELECT photo_id FROM album_photos WHERE album_id = ?)")
@@ -1146,11 +1181,14 @@ class GalleryDatabase:
         eff_ts_sql = (
             "CASE "
             "WHEN NULLIF(manual_date, '') IS NOT NULL "
-            "AND substr(COALESCE(NULLIF(taken_at, ''), ''), 1, 10) != manual_date "
-            "THEN manual_date || COALESCE(NULLIF(substr(taken_at, 11), ''), 'T00:00:00') "
+            "AND substr(COALESCE(NULLIF(taken_at, ''), ''), 1, 10) != substr(manual_date, 1, 10) "
+            "THEN substr(manual_date, 1, 10) || COALESCE(NULLIF(substr(taken_at, 11), ''), 'T00:00:00') "
             "ELSE COALESCE("
             "NULLIF(taken_at, ''), "
             "CASE "
+            "WHEN file_mtime IS NOT NULL AND file_mtime > 0 "
+            "AND (NULLIF(taken_date, '') IS NULL OR taken_date = strftime('%Y-%m-%d', file_mtime, 'unixepoch', 'localtime')) "
+            "THEN strftime('%Y-%m-%dT%H:%M:%S', file_mtime, 'unixepoch', 'localtime') "
             "WHEN NULLIF(taken_date, '') IS NOT NULL THEN taken_date || 'T00:00:00' "
             "WHEN file_mtime IS NOT NULL AND file_mtime > 0 "
             "THEN strftime('%Y-%m-%dT%H:%M:%S', file_mtime, 'unixepoch', 'localtime') "
@@ -1206,14 +1244,23 @@ class GalleryDatabase:
 
     def query_photos(self, query: FilterQuery, include_detections: bool = False) -> list[PhotoRecord]:
         where_sql, order_sql, params = self._build_query_sql(query)
-        sql = f"SELECT * FROM photos {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
-        params = [*params, query.limit, query.offset]
+        is_gps_bucket = bool(query.location_key and query.location_key.startswith("GPS ("))
+        if is_gps_bucket:
+            sql = f"SELECT * FROM photos {where_sql} ORDER BY {order_sql}"
+        else:
+            sql = f"SELECT * FROM photos {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+            params = [*params, query.limit, query.offset]
 
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             records = [self._row_to_photo(r) for r in rows]
-            if query.location_key and query.location_key.startswith("GPS ("):
+            if is_gps_bucket:
                 records = [r for r in records if r.display_location == query.location_key]
+                start = max(0, int(query.offset or 0))
+                if query.limit is not None and query.limit >= 0:
+                    records = records[start : start + int(query.limit)]
+                else:
+                    records = records[start:]
             if records:
                 pids = [r.photo_id for r in records if r.photo_id is not None]
                 if pids:
@@ -1268,11 +1315,24 @@ class GalleryDatabase:
         params: list[object] = []
 
         if manual_scientific_name is not None:
+            clean_sci = manual_scientific_name.strip()
             updates.append("manual_scientific_name = ?")
-            params.append(manual_scientific_name.strip() or None)
+            params.append(clean_sci or None)
+            updates.append("primary_scientific_name = ?")
+            params.append(clean_sci)
         if manual_common_name_cn is not None:
+            clean_cn = manual_common_name_cn.strip()
             updates.append("manual_common_name_cn = ?")
-            params.append(manual_common_name_cn.strip() or None)
+            params.append(clean_cn or None)
+            updates.append("primary_common_name_cn = ?")
+            params.append(clean_cn)
+        if manual_common_name_cn is not None or manual_scientific_name is not None:
+            has_sp = bool((manual_common_name_cn or "").strip() or (manual_scientific_name or "").strip())
+            updates.append("has_bird = ?")
+            params.append(1 if has_sp else 0)
+            updates.append("primary_common_name_en = ''")
+            updates.append("primary_order_cn = ''")
+            updates.append("primary_family_cn = ''")
         if rating is not None:
             if not 0 <= rating <= 5:
                 raise ValueError("rating must be between 0 and 5")
@@ -1286,8 +1346,10 @@ class GalleryDatabase:
         elif is_rejected is not None:
             updates.append("is_rejected = ?")
             params.append(int(is_rejected))
-            updates.append("pick_flag = ?")
-            params.append(-1 if is_rejected else 0)
+            if is_rejected:
+                updates.append("pick_flag = -1")
+            else:
+                updates.append("pick_flag = CASE WHEN pick_flag < 0 THEN 0 ELSE pick_flag END")
         if review_status is not None:
             updates.append("review_status = ?")
             params.append(review_status.value)
@@ -1368,9 +1430,11 @@ class GalleryDatabase:
                 UPDATE photos SET
                     manual_common_name_cn = ?,
                     manual_scientific_name = ?,
-                    primary_common_name_en = CASE WHEN ? != '' THEN ? ELSE primary_common_name_en END,
-                    primary_order_cn = CASE WHEN ? != '' THEN ? ELSE primary_order_cn END,
-                    primary_family_cn = CASE WHEN ? != '' THEN ? ELSE primary_family_cn END,
+                    primary_common_name_cn = ?,
+                    primary_scientific_name = ?,
+                    primary_common_name_en = ?,
+                    primary_order_cn = ?,
+                    primary_family_cn = ?,
                     has_bird = 1,
                     review_status = 'corrected',
                     is_rejected = 0,
@@ -1382,12 +1446,11 @@ class GalleryDatabase:
                     (
                         str(first["common_name_cn"]) or None,
                         str(first["scientific_name"]) or None,
-                        str(first["common_name_en"]),
-                        str(first["common_name_en"]),
-                        str(first["order_cn"]),
-                        str(first["order_cn"]),
-                        str(first["family_cn"]),
-                        str(first["family_cn"]),
+                        str(first["common_name_cn"] or ""),
+                        str(first["scientific_name"] or ""),
+                        str(first["common_name_en"] or ""),
+                        str(first["order_cn"] or ""),
+                        str(first["family_cn"] or ""),
                         now,
                         pid,
                     )
@@ -1521,15 +1584,33 @@ class GalleryDatabase:
             return 0
         deleted = 0
         with self.connect() as conn:
+            affected_manual_stacks: set[str] = set()
             for start in range(0, len(unique_ids), 500):
                 chunk = unique_ids[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT DISTINCT manual_stack_id FROM photos WHERE id IN ({placeholders}) "
+                    "AND manual_stack_id IS NOT NULL AND manual_stack_id != '' AND manual_stack_id != 'ungrouped'",
+                    chunk,
+                ).fetchall():
+                    affected_manual_stacks.add(str(r["manual_stack_id"]))
                 conn.execute(f"DELETE FROM photo_species WHERE photo_id IN ({placeholders})", chunk)
                 conn.execute(f"DELETE FROM album_photos WHERE photo_id IN ({placeholders})", chunk)
                 conn.execute(f"DELETE FROM photo_tags WHERE photo_id IN ({placeholders})", chunk)
                 conn.execute(f"DELETE FROM detections WHERE photo_id IN ({placeholders})", chunk)
                 cur = conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", chunk)
                 deleted += max(0, cur.rowcount)
+            # Clean up orphaned 1-photo manual stacks left behind after partial deletion
+            for msid in affected_manual_stacks:
+                rem = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM photos WHERE manual_stack_id = ?",
+                    (msid,),
+                ).fetchone()
+                if rem is not None and int(rem["cnt"] or 0) == 1:
+                    conn.execute(
+                        "UPDATE photos SET manual_stack_id = NULL, is_stack_cover = 0 WHERE manual_stack_id = ?",
+                        (msid,),
+                    )
         return deleted
 
     def list_photo_paths_for_audit(self) -> list[dict[str, object]]:
@@ -1588,8 +1669,10 @@ class GalleryDatabase:
                 if wf_norm == norm_target or wf_norm.startswith(prefix):
                     matching_watched.append(wf)
             if matching_watched:
-                ph = ",".join("?" for _ in matching_watched)
-                conn.execute(f"DELETE FROM watched_folders WHERE folder_path IN ({ph})", matching_watched)
+                for start in range(0, len(matching_watched), 500):
+                    chunk = matching_watched[start : start + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(f"DELETE FROM watched_folders WHERE folder_path IN ({ph})", chunk)
 
         return self.delete_photos(matching_photo_ids) if matching_photo_ids else 0
 
@@ -1649,12 +1732,20 @@ class GalleryDatabase:
             updates.append("gps_lon = COALESCE(gps_lon, ?)")
             params.append(fallback_lon)
         if manual_date is not None:
-            cleaned_date = manual_date.strip()
+            cleaned_date = manual_date.strip()[:10]
             updates.append("manual_date = ?")
             params.append(cleaned_date or None)
             if cleaned_date:
                 updates.append("taken_date = ?")
-                params.append(cleaned_date[:10])
+                params.append(cleaned_date)
+            else:
+                updates.append(
+                    "taken_date = COALESCE("
+                    "CASE WHEN length(COALESCE(taken_at, '')) >= 10 THEN substr(taken_at, 1, 10) ELSE NULL END, "
+                    "CASE WHEN file_mtime IS NOT NULL AND file_mtime > 0 "
+                    "THEN strftime('%Y-%m-%d', file_mtime, 'unixepoch', 'localtime') ELSE NULL END, "
+                    "taken_date)"
+                )
         if rating is not None:
             if not 0 <= rating <= 5:
                 raise ValueError("rating must be between 0 and 5")
@@ -1722,6 +1813,9 @@ class GalleryDatabase:
         "pick_flag",
         "is_rejected",
         "notes",
+        "checklist_id",
+        "manual_stack_id",
+        "is_stack_cover",
     )
 
     def capture_photos_snapshot(self, photo_ids: list[int]) -> dict[int, dict[str, object]]:
@@ -1972,10 +2066,13 @@ class GalleryDatabase:
             ]
             if not tids:
                 return 0, 0
-            ph = ",".join("?" for _ in tids)
-            cur_pt = conn.execute(f"DELETE FROM photo_tags WHERE tag_id IN ({ph})", tids)
-            removed_links = int(cur_pt.rowcount or 0)
-            conn.execute(f"DELETE FROM tag_definitions WHERE id IN ({ph})", tids)
+            removed_links = 0
+            for start in range(0, len(tids), 500):
+                chunk = tids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                cur_pt = conn.execute(f"DELETE FROM photo_tags WHERE tag_id IN ({ph})", chunk)
+                removed_links += int(cur_pt.rowcount or 0)
+                conn.execute(f"DELETE FROM tag_definitions WHERE id IN ({ph})", chunk)
             return len(tids), removed_links
 
     def get_tag_ids_for_photos(self, photo_ids: list[int]) -> dict[int, set[int]]:
@@ -2017,13 +2114,17 @@ class GalleryDatabase:
         changed = 0
         with self.connect() as conn:
             if rems:
-                p_ph = ",".join("?" for _ in clean_pids)
-                t_ph = ",".join("?" for _ in rems)
-                cur = conn.execute(
-                    f"DELETE FROM photo_tags WHERE photo_id IN ({p_ph}) AND tag_id IN ({t_ph})",
-                    [*clean_pids, *rems],
-                )
-                changed += int(cur.rowcount or 0)
+                for p_start in range(0, len(clean_pids), 500):
+                    p_chunk = clean_pids[p_start : p_start + 500]
+                    p_ph = ",".join("?" for _ in p_chunk)
+                    for t_start in range(0, len(rems), 200):
+                        t_chunk = rems[t_start : t_start + 200]
+                        t_ph = ",".join("?" for _ in t_chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM photo_tags WHERE photo_id IN ({p_ph}) AND tag_id IN ({t_ph})",
+                            [*p_chunk, *t_chunk],
+                        )
+                        changed += int(cur.rowcount or 0)
             if adds:
                 rows = [(pid, tid, now) for pid in clean_pids for tid in adds]
                 conn.executemany(
@@ -2166,12 +2267,15 @@ class GalleryDatabase:
                 "COALESCE(NULLIF(manual_common_name_cn, ''), NULLIF(primary_common_name_cn, ''), "
                 "NULLIF(manual_scientific_name, ''), NULLIF(primary_scientific_name, '')) IS NOT NULL"
             )
+        def _esc_like(raw_p: str) -> str:
+            return raw_p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
         if os.name == "nt":
-            clauses.append("NOT (LOWER(folder_path) = ? OR LOWER(folder_path) LIKE ?)")
-            params.extend([norm_excl.lower(), excl_prefix.lower() + "%"])
+            clauses.append("NOT (LOWER(folder_path) = ? OR LOWER(folder_path) LIKE ? ESCAPE '\\')")
+            params.extend([norm_excl.lower(), _esc_like(excl_prefix.lower())])
         else:
-            clauses.append("NOT (folder_path = ? OR folder_path LIKE ?)")
-            params.extend([norm_excl, excl_prefix + "%"])
+            clauses.append("NOT (folder_path = ? OR folder_path LIKE ? ESCAPE '\\')")
+            params.extend([norm_excl, _esc_like(excl_prefix)])
         where_sql = " AND ".join(clauses)
         with self.connect() as conn:
             row = conn.execute(f"SELECT COUNT(*) AS c FROM photos WHERE {where_sql}", params).fetchone()
@@ -2716,11 +2820,13 @@ class GalleryDatabase:
 
         with self.connect() as conn:
             # 1. Remove duplicate favorite_locations first (keeping keep_fav_id if valid)
-            placeholders_names = ",".join("?" for _ in all_names)
-            fav_rows = conn.execute(
-                f"SELECT * FROM favorite_locations WHERE name IN ({placeholders_names})",
-                all_names,
-            ).fetchall()
+            fav_rows = []
+            for start in range(0, len(all_names), 500):
+                chunk = all_names[start : start + 500]
+                ph_n = ",".join("?" for _ in chunk)
+                fav_rows.extend(
+                    conn.execute(f"SELECT * FROM favorite_locations WHERE name IN ({ph_n})", chunk).fetchall()
+                )
             matched_fav_ids = {int(r["id"]) for r in fav_rows}
             if source_fav_ids:
                 matched_fav_ids.update(int(fid) for fid in source_fav_ids if fid is not None)
@@ -2738,9 +2844,11 @@ class GalleryDatabase:
             to_delete_ids = [fid for fid in matched_fav_ids if fid != kept_id]
             removed_favs = 0
             if to_delete_ids:
-                ph_del = ",".join("?" for _ in to_delete_ids)
-                cur_del = conn.execute(f"DELETE FROM favorite_locations WHERE id IN ({ph_del})", to_delete_ids)
-                removed_favs = max(0, cur_del.rowcount)
+                for start in range(0, len(to_delete_ids), 500):
+                    chunk = to_delete_ids[start : start + 500]
+                    ph_del = ",".join("?" for _ in chunk)
+                    cur_del = conn.execute(f"DELETE FROM favorite_locations WHERE id IN ({ph_del})", chunk)
+                    removed_favs += max(0, cur_del.rowcount)
 
             # Upsert the single canonical favorite location
             if kept_id is not None:
@@ -2820,11 +2928,15 @@ class GalleryDatabase:
                 photo_sets.append("gps_lon = COALESCE(gps_lon, ?)")
                 photo_params.append(target_lng)
 
-            cur_photos = conn.execute(
-                f"UPDATE photos SET {', '.join(photo_sets)} WHERE location_name IN ({placeholders_names})",
-                [*photo_params, *all_names],
-            )
-            updated_photos = max(0, cur_photos.rowcount)
+            updated_photos = 0
+            for start in range(0, len(all_names), 500):
+                chunk = all_names[start : start + 500]
+                ph_n = ",".join("?" for _ in chunk)
+                cur_photos = conn.execute(
+                    f"UPDATE photos SET {', '.join(photo_sets)} WHERE location_name IN ({ph_n})",
+                    [*photo_params, *chunk],
+                )
+                updated_photos += max(0, cur_photos.rowcount)
 
             # 3. Sync all linked birding_checklists whose location_name matches any merged spot
             cl_sets = ["location_name = ?"]
@@ -2844,11 +2956,15 @@ class GalleryDatabase:
                 cl_sets.append("lng = COALESCE(lng, ?)")
                 cl_params.append(target_lng)
 
-            cur_cl = conn.execute(
-                f"UPDATE birding_checklists SET {', '.join(cl_sets)} WHERE location_name IN ({placeholders_names})",
-                [*cl_params, *all_names],
-            )
-            updated_checklists = max(0, cur_cl.rowcount)
+            updated_checklists = 0
+            for start in range(0, len(all_names), 500):
+                chunk = all_names[start : start + 500]
+                ph_n = ",".join("?" for _ in chunk)
+                cur_cl = conn.execute(
+                    f"UPDATE birding_checklists SET {', '.join(cl_sets)} WHERE location_name IN ({ph_n})",
+                    [*cl_params, *chunk],
+                )
+                updated_checklists += max(0, cur_cl.rowcount)
 
             return updated_photos, updated_checklists, removed_favs
 
@@ -3187,6 +3303,10 @@ class GalleryDatabase:
                 chunk = unique_ids[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 conn.execute(
+                    f"UPDATE photos SET checklist_id = NULL WHERE checklist_id IN ({placeholders})",
+                    chunk,
+                )
+                conn.execute(
                     f"DELETE FROM birding_checklist_items WHERE checklist_id IN ({placeholders})",
                     chunk,
                 )
@@ -3200,6 +3320,7 @@ class GalleryDatabase:
     def clear_all_checklists(self) -> int:
         """Delete all saved personal birding checklists in one transaction."""
         with self.connect() as conn:
+            conn.execute("UPDATE photos SET checklist_id = NULL WHERE checklist_id IS NOT NULL")
             conn.execute("DELETE FROM birding_checklist_items")
             cur = conn.execute("DELETE FROM birding_checklists")
             return max(0, cur.rowcount)
@@ -3420,6 +3541,8 @@ class GalleryDatabase:
         species_cn: str,
         photo_id: int,
         crop_rect: tuple[float, float, float, float] | None = None,
+        *,
+        aliases: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         """Pin a specific photo (and optional normalized crop rect) as the custom Field Guide cover."""
         sp = species_cn.strip()
@@ -3428,7 +3551,11 @@ class GalleryDatabase:
         norm_crop = self._normalize_cover_crop(crop_rect)
         cx, cy, cw, ch = norm_crop if norm_crop is not None else (None, None, None, None)
         now = _utc_now()
+        alias_others = [a.strip() for a in (aliases or ()) if a and a.strip() and a.strip() != sp]
         with self.connect() as conn:
+            if alias_others:
+                ph = ",".join("?" for _ in alias_others)
+                conn.execute(f"DELETE FROM species_covers WHERE species_cn IN ({ph})", alias_others)
             conn.execute(
                 """
                 INSERT INTO species_covers (species_cn, photo_id, crop_x, crop_y, crop_w, crop_h, updated_at)
@@ -3444,30 +3571,45 @@ class GalleryDatabase:
                 (sp, int(photo_id), cx, cy, cw, ch, now),
             )
 
-    def clear_species_cover(self, species_cn: str) -> None:
-        """Remove the custom Field Guide cover for *species_cn* (reverts to automatic best photo)."""
-        sp = species_cn.strip()
-        if not sp:
+    def clear_species_cover(
+        self,
+        species_cn: str,
+        *,
+        aliases: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        """Remove the custom Field Guide cover for *species_cn* (and any taxonomy aliases)."""
+        names = list(dict.fromkeys([species_cn.strip(), *(a.strip() for a in (aliases or ()) if a and a.strip())]))
+        names = [n for n in names if n]
+        if not names:
             return
+        ph = ",".join("?" for _ in names)
         with self.connect() as conn:
-            conn.execute("DELETE FROM species_covers WHERE species_cn = ?", (sp,))
+            conn.execute(f"DELETE FROM species_covers WHERE species_cn IN ({ph})", names)
 
     def get_species_cover_info(
-        self, species_cn: str
+        self,
+        species_cn: str,
+        *,
+        aliases: list[str] | tuple[str, ...] | None = None,
     ) -> tuple[int, tuple[float, float, float, float] | None] | None:
-        """Return `(photo_id, crop_rect_or_None)` for *species_cn*, or None if using default."""
+        """Return `(photo_id, crop_rect_or_None)` for *species_cn* (matching taxonomy aliases too), or None."""
         sp = species_cn.strip()
-        if not sp:
+        names = list(dict.fromkeys([sp, *(a.strip() for a in (aliases or ()) if a and a.strip())]))
+        names = [n for n in names if n]
+        if not names:
             return None
+        ph = ",".join("?" for _ in names)
         with self.connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT sc.photo_id, sc.crop_x, sc.crop_y, sc.crop_w, sc.crop_h
                 FROM species_covers sc
                 JOIN photos p ON p.id = sc.photo_id
-                WHERE sc.species_cn = ? AND p.is_rejected = 0
+                WHERE sc.species_cn IN ({ph}) AND p.is_rejected = 0
+                ORDER BY CASE WHEN sc.species_cn = ? THEN 0 ELSE 1 END, sc.updated_at DESC
+                LIMIT 1
                 """,
-                (sp,),
+                [*names, sp],
             ).fetchone()
         if row is None:
             return None
@@ -3483,9 +3625,14 @@ class GalleryDatabase:
             )
         return int(row["photo_id"]), crop
 
-    def get_species_cover_photo_id(self, species_cn: str) -> int | None:
-        """Return the custom pinned cover photo_id for *species_cn*, or None if using default."""
-        info = self.get_species_cover_info(species_cn)
+    def get_species_cover_photo_id(
+        self,
+        species_cn: str,
+        *,
+        aliases: list[str] | tuple[str, ...] | None = None,
+    ) -> int | None:
+        """Return the custom pinned cover photo_id for *species_cn* (or its taxonomy aliases), or None."""
+        info = self.get_species_cover_info(species_cn, aliases=aliases)
         return info[0] if info is not None else None
 
     def list_species_covers(self) -> dict[str, int]:
@@ -3500,6 +3647,44 @@ class GalleryDatabase:
                 """
             ).fetchall()
         return {str(r["species_cn"]): int(r["photo_id"]) for r in rows}
+
+    def list_species_cover_records(
+        self,
+    ) -> list[tuple[str, int, str | None, str | None, tuple[float, float, float, float] | None]]:
+        """Return `(species_cn, photo_id, thumbnail_path, file_path, crop_rect)` for all active custom covers."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT sc.species_cn, sc.photo_id, p.thumbnail_path, p.file_path,
+                       sc.crop_x, sc.crop_y, sc.crop_w, sc.crop_h
+                FROM species_covers sc
+                JOIN photos p ON p.id = sc.photo_id
+                WHERE p.is_rejected = 0
+                ORDER BY sc.updated_at DESC
+                """
+            ).fetchall()
+        out: list[tuple[str, int, str | None, str | None, tuple[float, float, float, float] | None]] = []
+        for r in rows:
+            crop = None
+            if (
+                r["crop_x"] is not None
+                and r["crop_y"] is not None
+                and r["crop_w"] is not None
+                and r["crop_h"] is not None
+            ):
+                crop = self._normalize_cover_crop(
+                    (float(r["crop_x"]), float(r["crop_y"]), float(r["crop_w"]), float(r["crop_h"]))
+                )
+            out.append(
+                (
+                    str(r["species_cn"]),
+                    int(r["photo_id"]),
+                    str(r["thumbnail_path"]) if r["thumbnail_path"] else None,
+                    str(r["file_path"]) if r["file_path"] else None,
+                    crop,
+                )
+            )
+        return out
 
     # ---------------- Stats & Species Breakdown ----------------
 
@@ -4097,8 +4282,11 @@ class GalleryDatabase:
                 return {"species": [], "location": "", "tags_count": 0, "albums_count": 0}
 
             # Fill missing date/location/EXIF/rating/pick/species summary fields without erasing stronger target values
-            taken_date = dst["taken_date"] or src["taken_date"]
             manual_date = dst["manual_date"] or src["manual_date"]
+            if not dst["manual_date"] and src["manual_date"]:
+                taken_date = str(src["manual_date"]).strip()[:10]
+            else:
+                taken_date = dst["taken_date"] or src["taken_date"]
             taken_at = dst["taken_at"] or src["taken_at"]
             loc_name = dst["location_name"] or src["location_name"] or ""
             loc_prov = dst["location_province"] or src["location_province"] or ""
@@ -4109,54 +4297,71 @@ class GalleryDatabase:
             gps_lon = dst["gps_lon"] if dst["gps_lon"] is not None else src["gps_lon"]
             rating = int(dst["rating"] or 0) if int(dst["rating"] or 0) > 0 else int(src["rating"] or 0)
             pick_flag = int(dst["pick_flag"] or 0) if int(dst["pick_flag"] or 0) != 0 else int(src["pick_flag"] or 0)
+            is_rejected = 1 if pick_flag < 0 else (0 if pick_flag > 0 else int(dst["is_rejected"] or 0))
             notes = dst["notes"] or src["notes"] or ""
 
-            # Copy all co-occurring species rows
-            sp_rows = conn.execute(
-                """
-                SELECT common_name_cn, scientific_name, common_name_en, order_cn, family_cn
-                FROM photo_species WHERE photo_id = ? ORDER BY id ASC
-                """,
-                (int(source_photo_id),),
-            ).fetchall()
-            species_names: list[str] = []
-            for sr in sp_rows:
-                cn = str(sr["common_name_cn"] or "").strip()
-                if not cn:
-                    continue
-                species_names.append(cn)
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO photo_species
-                    (photo_id, common_name_cn, scientific_name, common_name_en, order_cn, family_cn, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(target_photo_id),
-                        cn,
-                        str(sr["scientific_name"] or ""),
-                        str(sr["common_name_en"] or ""),
-                        str(sr["order_cn"] or ""),
-                        str(sr["family_cn"] or ""),
-                        now,
-                    ),
-                )
+            dst_has_sp = bool(
+                (dst["manual_common_name_cn"] or "").strip()
+                or (dst["primary_common_name_cn"] or "").strip()
+                or (dst["manual_scientific_name"] or "").strip()
+                or (dst["primary_scientific_name"] or "").strip()
+            )
+            dst_rs = str(dst["review_status"] or "").strip()
+            src_rs = str(src["review_status"] or "").strip()
+            eff_review_status = src_rs if (dst_rs in ("", "unreviewed") and src_rs) else (dst_rs or "unreviewed")
 
-            primary_cn = src["manual_common_name_cn"] or src["primary_common_name_cn"] or (species_names[0] if species_names else "")
-            primary_sci = src["manual_scientific_name"] or src["primary_scientific_name"] or ""
-            primary_en = src["primary_common_name_en"] or ""
-            primary_ord = src["primary_order_cn"] or ""
-            primary_fam = src["primary_family_cn"] or ""
-            if primary_cn and not species_names:
-                species_names.append(str(primary_cn))
-                conn.execute(
+            # Copy all co-occurring species rows (only when target has no species yet, avoiding RAW+JPG overwrites)
+            species_names: list[str] = []
+            primary_cn = ""
+            primary_sci = ""
+            primary_en = ""
+            primary_ord = ""
+            primary_fam = ""
+            if not dst_has_sp:
+                sp_rows = conn.execute(
                     """
-                    INSERT OR IGNORE INTO photo_species
-                    (photo_id, common_name_cn, scientific_name, common_name_en, order_cn, family_cn, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    SELECT common_name_cn, scientific_name, common_name_en, order_cn, family_cn
+                    FROM photo_species WHERE photo_id = ? ORDER BY id ASC
                     """,
-                    (int(target_photo_id), str(primary_cn), str(primary_sci), str(primary_en), str(primary_ord), str(primary_fam), now),
-                )
+                    (int(source_photo_id),),
+                ).fetchall()
+                for sr in sp_rows:
+                    cn = str(sr["common_name_cn"] or "").strip()
+                    if not cn:
+                        continue
+                    species_names.append(cn)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO photo_species
+                        (photo_id, common_name_cn, scientific_name, common_name_en, order_cn, family_cn, added_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            int(target_photo_id),
+                            cn,
+                            str(sr["scientific_name"] or ""),
+                            str(sr["common_name_en"] or ""),
+                            str(sr["order_cn"] or ""),
+                            str(sr["family_cn"] or ""),
+                            now,
+                        ),
+                    )
+
+                primary_cn = src["manual_common_name_cn"] or src["primary_common_name_cn"] or (species_names[0] if species_names else "")
+                primary_sci = src["manual_scientific_name"] or src["primary_scientific_name"] or ""
+                primary_en = src["primary_common_name_en"] or ""
+                primary_ord = src["primary_order_cn"] or ""
+                primary_fam = src["primary_family_cn"] or ""
+                if primary_cn and not species_names:
+                    species_names.append(str(primary_cn))
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO photo_species
+                        (photo_id, common_name_cn, scientific_name, common_name_en, order_cn, family_cn, added_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (int(target_photo_id), str(primary_cn), str(primary_sci), str(primary_en), str(primary_ord), str(primary_fam), now),
+                    )
 
             conn.execute(
                 """
@@ -4173,6 +4378,8 @@ class GalleryDatabase:
                     gps_lon = ?,
                     rating = ?,
                     pick_flag = ?,
+                    is_rejected = ?,
+                    review_status = ?,
                     notes = ?,
                     has_bird = CASE WHEN ? != '' THEN 1 ELSE has_bird END,
                     primary_common_name_cn = CASE WHEN ? != '' THEN ? ELSE primary_common_name_cn END,
@@ -4198,6 +4405,8 @@ class GalleryDatabase:
                     gps_lon,
                     rating,
                     pick_flag,
+                    is_rejected,
+                    eff_review_status,
                     notes,
                     primary_cn,
                     primary_cn,

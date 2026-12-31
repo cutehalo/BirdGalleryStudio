@@ -310,6 +310,24 @@ class TaxonomyMapper:
             if base.common_name_cn and base.common_name_cn != entry.common_name_cn:
                 alias_cn.setdefault(base.common_name_cn, active_key)
 
+        # In Zheng 4th mode, also register AviList names/scientific names as reverse aliases so
+        # any photo or checklist tagged under AviList resolves seamlessly without splitting.
+        if not use_avilist:
+            for b_key, rec in sp_map.items():
+                act_k = base_key_to_active_key.get(b_key)
+                if not act_k:
+                    continue
+                av_cn = str(rec.get("a") or "").strip()
+                av_sci = self.normalize_scientific(str(rec.get("s") or ""))
+                if av_sci and av_sci not in by_sci:
+                    alias_sci.setdefault(av_sci, act_k)
+                if av_cn:
+                    if av_cn not in by_cn:
+                        alias_cn.setdefault(av_cn, act_k)
+                    names = all_cns_by_active.setdefault(act_k, [])
+                    if av_cn not in names:
+                        names.append(av_cn)
+
         # Register bundled Z4 <-> AviList / legacy alias tables pointing to the active key
         for old_sci, z4_sci in z4_sci_aliases.items():
             act_k = base_key_to_active_key.get(z4_sci)

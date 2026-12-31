@@ -106,6 +106,7 @@ class _FloatingBirdSpeciesBadge(QWidget):
     """Floating circular button-framed bird Sprite icon + species caption pill shown while scrolling."""
 
     clicked = Signal(int)  # start_row of active run
+    left = Signal()
 
     _CIRCLE_D = 52
     _PAD_X = 8
@@ -183,6 +184,7 @@ class _FloatingBirdSpeciesBadge(QWidget):
     def leaveEvent(self, event) -> None:  # noqa: N802
         self._hovered = False
         self.update()
+        self.left.emit()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -309,6 +311,7 @@ class GridSpeciesScrubberOverlay(QWidget):
 
         self.floating_badge = _FloatingBirdSpeciesBadge(viewport_parent)
         self.floating_badge.clicked.connect(self.jump_to_row_requested.emit)
+        self.floating_badge.left.connect(self._on_badge_left)
 
         self._auto_hide_timer = QTimer(self)
         self._auto_hide_timer.setSingleShot(True)
@@ -385,22 +388,30 @@ class GridSpeciesScrubberOverlay(QWidget):
                     picked.add(idx)
                     selected_runs.append(self._runs[idx])
 
-        nodes: list[tuple[SpeciesRun, float, QPixmap]] = []
+        raw_ys: list[float] = []
         min_gap = float(self._NODE_D + 5)
+        min_y = 4.0 + self._NODE_D * 0.5
+        max_y = max(min_y, float(self.height()) - 4.0 - self._NODE_D * 0.5)
         last_y = -1e9
         n_sel = len(selected_runs)
         for idx, run in enumerate(selected_runs):
             if n_sel == 1:
-                raw_y = 4.0 + self._NODE_D * 0.5
+                raw_y = min_y
             else:
-                # Blend actual scroll position with uniform spacing so pins stay clean and clickable
                 uniform_frac = idx / float(n_sel - 1)
                 blended = run.center_frac * 0.65 + uniform_frac * 0.35
-                raw_y = 4.0 + self._NODE_D * 0.5 + blended * usable_h
-            y_px = max(raw_y, last_y + min_gap)
-            max_y = float(self.height()) - 4.0 - self._NODE_D * 0.5
-            y_px = min(y_px, max_y)
+                raw_y = min_y + blended * usable_h
+            y_px = min(max_y, max(raw_y, last_y + min_gap))
             last_y = y_px
+            raw_ys.append(y_px)
+
+        # Backwards pass so bottom-clamped nodes spread upwards cleanly instead of piling onto max_y
+        for idx in range(n_sel - 2, -1, -1):
+            if raw_ys[idx] > raw_ys[idx + 1] - min_gap:
+                raw_ys[idx] = max(min_y, raw_ys[idx + 1] - min_gap)
+
+        nodes: list[tuple[SpeciesRun, float, QPixmap]] = []
+        for run, y_px in zip(selected_runs, raw_ys):
             pix = _render_species_sprite_pixmap(
                 self._stickers,
                 run.species_cn,
@@ -447,12 +458,17 @@ class GridSpeciesScrubberOverlay(QWidget):
             return
 
         if show_badge:
-            self.floating_badge.set_species_run(matched, self._stickers)
+            if self.floating_badge.current_run() != matched:
+                self.floating_badge.set_species_run(matched, self._stickers)
             self._reposition_floating_badge()
             self.floating_badge.setVisible(True)
             self.floating_badge.raise_()
             if not self._badge_pinned_by_hover and not self._dragging:
                 self._auto_hide_timer.start()
+
+    def _on_badge_left(self) -> None:
+        if not self._badge_pinned_by_hover and not self._dragging and self.floating_badge.isVisible():
+            self._auto_hide_timer.start(900)
 
     def _reposition_floating_badge(self, explicit_center_y: float | None = None) -> None:
         parent = self.parentWidget()

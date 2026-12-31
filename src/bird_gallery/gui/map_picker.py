@@ -972,12 +972,20 @@ class MapPickerDialog(QDialog):
     def picked_result(self) -> MapPickedResult | None:
         return self._result
 
-    def closeEvent(self, event) -> None:
+    def _teardown(self) -> None:
+        self._tracker.shutdown(800)
         self.map_widget.shutdown()
+
+    def closeEvent(self, event) -> None:
+        self._teardown()
         super().closeEvent(event)
 
+    def done(self, result: int) -> None:
+        self._teardown()
+        super().done(result)
+
     def reject(self) -> None:
-        self.map_widget.shutdown()
+        self._teardown()
         super().reject()
 
     # ---------------- Handlers ----------------

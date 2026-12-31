@@ -393,6 +393,14 @@ def list_cities(province: str) -> list[CityEntry]:
     return list(CITIES_BY_PROVINCE.get(prov, []))
 
 
+def _strip_single_admin_suffix(name: str) -> str:
+    """Strip at most one trailing Chinese administrative suffix ('市'/'区'/'县'/'州'/'盟') while keeping >=2 chars."""
+    s = name.strip()
+    if len(s) >= 3 and s[-1] in ("市", "区", "县", "州", "盟"):
+        return s[:-1]
+    return s
+
+
 def get_city_entry(province: str, city: str) -> CityEntry | None:
     prov = normalize_province_name(province)
     c_clean = city.strip()
@@ -400,7 +408,8 @@ def get_city_entry(province: str, city: str) -> CityEntry | None:
         return None
     candidates = CITIES_BY_PROVINCE.get(prov, ALL_CITIES)
     for entry in candidates:
-        if entry.city == c_clean or entry.city.startswith(c_clean) or c_clean.startswith(entry.city.rstrip("市区县州盟")):
+        stem = _strip_single_admin_suffix(entry.city)
+        if entry.city == c_clean or entry.city.startswith(c_clean) or (len(stem) >= 2 and c_clean.startswith(stem)):
             return entry
     return None
 

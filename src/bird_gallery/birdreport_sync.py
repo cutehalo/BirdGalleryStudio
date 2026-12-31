@@ -389,11 +389,22 @@ _INSPECT_PAGE_JS_TPL = r"""
 
     // 2. On Report Detail Page (/home/record/page.html)
     if (path.indexOf('/record/page.html') !== -1) {
+        if (window.__agy_nav_prev) {
+            return JSON.stringify({stage: 'navigating', href: href});
+        }
         if (isVerifyVisible) {
             return JSON.stringify({stage: 'waiting_verify'});
         }
         var serialSpan = document.getElementById('serialid');
         var serialTxt = serialSpan ? (serialSpan.innerText || '').trim() : '';
+        var parsedSerial = serialTxt.replace('观鸟报告', '').trim();
+        var prevSerial = %PREV_SERIAL_JSON%;
+        if (expectedSerial && parsedSerial && parsedSerial !== expectedSerial) {
+            return JSON.stringify({stage: 'loading_report'});
+        }
+        if (!expectedSerial && prevSerial && parsedSerial && parsedSerial === prevSerial) {
+            return JSON.stringify({stage: 'loading_report'});
+        }
         var timeBegin = (document.getElementById('timebegin')?.innerText || '').trim();
         var timeEnd = (document.getElementById('timeend')?.innerText || '').trim();
         var pointName = (document.getElementById('pointname')?.innerText || '').trim();
@@ -406,7 +417,7 @@ _INSPECT_PAGE_JS_TPL = r"""
         if (serialTxt.indexOf('观鸟报告') !== -1 && (items.length > 0 || (expectedCnt === 0 && noneEl))) {
             return JSON.stringify({
                 stage: 'done',
-                serial_id: serialTxt.replace('观鸟报告', '').trim(),
+                serial_id: parsedSerial,
                 start_time: timeBegin,
                 end_time: timeEnd,
                 address: pointName,
@@ -546,6 +557,14 @@ def fetch_birdreport_targets_via_browser(
                 else:
                     on_status(f"🔄 正在读取第 {idx + 1}/{len(targets)} 篇报告（{target.value[:36]}）...")
 
+            # Mark current document stale before navigating so Report #1's DOM can never be re-read as Report #2
+            prev_serial = results[-1].serial_id if results else ""
+            if idx > 0:
+                try:
+                    ws.call("Runtime.evaluate", {"expression": "window.__agy_nav_prev = true;", "returnByValue": True})
+                except Exception:
+                    pass
+
             # Explicitly navigate the attached tab so Edge's first-run/newtab never races with --app
             try:
                 ws.call("Page.navigate", {"url": target.start_url})
@@ -556,7 +575,11 @@ def fetch_birdreport_targets_via_browser(
             time.sleep(0.45)
 
             expected_serial = target.value if target.kind == "serial_id" else ""
-            js_expr = _INSPECT_PAGE_JS_TPL.replace("%SERIAL_JSON%", json.dumps(expected_serial))
+            js_expr = (
+                _INSPECT_PAGE_JS_TPL
+                .replace("%SERIAL_JSON%", json.dumps(expected_serial))
+                .replace("%PREV_SERIAL_JSON%", json.dumps(prev_serial))
+            )
 
             deadline = time.monotonic() + timeout_per_target_sec
             notified_verify = False

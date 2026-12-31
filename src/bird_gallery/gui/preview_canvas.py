@@ -254,7 +254,7 @@ class _ImageGraphicsView(QGraphicsView):
         self._exposure_bypass: bool = False
         self._full_boost_timer = QTimer(self)
         self._full_boost_timer.setSingleShot(True)
-        self._full_boost_timer.timeout.connect(self._ensure_full_pixmap_active)
+        self._full_boost_timer.timeout.connect(self._on_full_boost_timer)
         self._exposure_overlay: ExposureBoostOverlay | None = None
 
         self._resize_sharpen_timer = QTimer(self)
@@ -314,6 +314,12 @@ class _ImageGraphicsView(QGraphicsView):
     def estimate_auto_exposure(self) -> ExposureBoostParams:
         src = self._full_qimage if (self._full_qimage is not None and not self._full_qimage.isNull()) else self._placeholder_qimage
         return estimate_dark_subject_boost_from_qimage(src, crop_box_norm=self._crop_box_norm)
+
+    def _on_full_boost_timer(self) -> None:
+        if self._fit_mode:
+            self._render_crisp_fit_pixmap(reuse_base=True)
+        else:
+            self._ensure_full_pixmap_active()
 
     def _refresh_exposure_display(self, *, immediate: bool = True) -> None:
         if self._full_qimage is not None and not self._full_qimage.isNull():
@@ -707,6 +713,18 @@ class _ImageGraphicsView(QGraphicsView):
         self._zoom_factor = self.transform().m11()
         self.zoom_changed.emit(self._zoom_factor)
 
+    def clear_image(self) -> None:
+        """Clear any previously displayed full-res or placeholder image so stale frames are never reused."""
+        self._full_boost_timer.stop()
+        self._full_qimage = None
+        self._fit_base_qimage = None
+        self._placeholder_qimage = None
+        self._full_pixmap = None
+        self._full_pixmap_params = None
+        self._using_fit_pixmap = False
+        self._pixmap_item.setPixmap(QPixmap())
+        self._scene.setSceneRect(QRectF())
+
     def set_full_image(self, qimg: QImage) -> None:
         """Display a full-resolution QImage with HiDPI physical-pixel alignment."""
         if qimg.isNull():
@@ -950,6 +968,7 @@ class LoupePreviewWidget(QWidget):
         self._full_res_cache: OrderedDict[str, QImage] = OrderedDict()
         self._show_focus_points: bool = False
         self._focus_point_cache: OrderedDict[str, FocusPointInfo | None] = OrderedDict()
+        self._pending_auto_exposure: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -958,12 +977,13 @@ class LoupePreviewWidget(QWidget):
         top_bar = QWidget()
         top_bar.setObjectName("LoupeTopBar")
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(12, 7, 12, 7)
-        top_layout.setSpacing(6)
+        top_layout.setContentsMargins(8, 6, 8, 6)
+        top_layout.setSpacing(4)
 
-        self.btn_back = QPushButton("返回网格  G")
+        self.btn_back = QPushButton("返回 G")
         self.btn_back.setObjectName("SubtleActionBtn")
         self.btn_back.setIconSize(QSize(14, 14))
+        self.btn_back.setToolTip("返回网格视图 (G)")
         self.btn_back.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_back.clicked.connect(self.back_to_grid_requested.emit)
         top_layout.addWidget(self.btn_back)
@@ -977,7 +997,7 @@ class LoupePreviewWidget(QWidget):
         self.lbl_res_badge.setVisible(False)
         top_layout.addWidget(self.lbl_res_badge)
 
-        self.btn_edit_tags = QPushButton("特征标签")
+        self.btn_edit_tags = QPushButton("标签")
         self.btn_edit_tags.setObjectName("SubtleActionBtn")
         self.btn_edit_tags.setIconSize(QSize(14, 14))
         self.btn_edit_tags.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -985,7 +1005,7 @@ class LoupePreviewWidget(QWidget):
         self.btn_edit_tags.clicked.connect(self.edit_tags_requested.emit)
         top_layout.addWidget(self.btn_edit_tags)
 
-        self.btn_toggle_focus_points = QPushButton("⊕ 对焦点: 关")
+        self.btn_toggle_focus_points = QPushButton("⊕ 对焦点")
         self.btn_toggle_focus_points.setObjectName("SubHeaderToggleBtn")
         self.btn_toggle_focus_points.setCheckable(True)
         self.btn_toggle_focus_points.setChecked(False)
@@ -995,7 +1015,7 @@ class LoupePreviewWidget(QWidget):
         self.btn_toggle_focus_points.toggled.connect(self._on_focus_points_btn_toggled)
         top_layout.addWidget(self.btn_toggle_focus_points)
 
-        self.btn_toggle_focus_overlay = QPushButton("🎯 检测框: 开")
+        self.btn_toggle_focus_overlay = QPushButton("🎯 检测框")
         self.btn_toggle_focus_overlay.setObjectName("SubHeaderToggleBtn")
         self.btn_toggle_focus_overlay.setCheckable(True)
         self.btn_toggle_focus_overlay.setChecked(True)
@@ -1005,7 +1025,7 @@ class LoupePreviewWidget(QWidget):
         self.btn_toggle_focus_overlay.toggled.connect(self._on_focus_overlay_btn_toggled)
         top_layout.addWidget(self.btn_toggle_focus_overlay)
 
-        self.btn_eval_focus = QPushButton("检测当前图")
+        self.btn_eval_focus = QPushButton("测焦")
         self.btn_eval_focus.setObjectName("SubtleActionBtn")
         self.btn_eval_focus.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_eval_focus.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1013,7 +1033,7 @@ class LoupePreviewWidget(QWidget):
         self.btn_eval_focus.clicked.connect(self.evaluate_current_focus_requested.emit)
         top_layout.addWidget(self.btn_eval_focus)
 
-        self.btn_exposure_boost = QPushButton("曝光提亮")
+        self.btn_exposure_boost = QPushButton("提亮")
         self.btn_exposure_boost.setObjectName("SubHeaderToggleBtn")
         self.btn_exposure_boost.setCheckable(True)
         self.btn_exposure_boost.setChecked(False)
@@ -1031,8 +1051,10 @@ class LoupePreviewWidget(QWidget):
         self.lbl_zoom.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         top_layout.addWidget(self.lbl_zoom)
 
-        self.btn_fit = QPushButton("适应窗口")
-        self.btn_100 = QPushButton("1:1 原尺寸")
+        self.btn_fit = QPushButton("适应")
+        self.btn_fit.setToolTip("适应窗口大小")
+        self.btn_100 = QPushButton("1:1")
+        self.btn_100.setToolTip("1:1 原始像素尺寸")
         for b in (self.btn_fit, self.btn_100):
             b.setObjectName("SubtleActionBtn")
             b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1116,6 +1138,17 @@ class LoupePreviewWidget(QWidget):
         self.exposure_overlay.reset_params()
 
     def trigger_auto_exposure_boost(self, *, open_panel: bool = True) -> ExposureBoostParams:
+        has_img = (
+            (self.canvas._full_qimage is not None and not self.canvas._full_qimage.isNull())
+            or (self.canvas._placeholder_qimage is not None and not self.canvas._placeholder_qimage.isNull())
+        )
+        if not has_img and self._active_worker is not None and self._active_worker.isRunning():
+            # Image is still decoding off-thread; defer auto-exposure until the real frame lands
+            self._pending_auto_exposure = True
+            if open_panel:
+                self.toggle_exposure_tool(True)
+            return ExposureBoostParams()
+        self._pending_auto_exposure = False
         est = self.canvas.estimate_auto_exposure()
         self.set_exposure_boost(est, open_panel=open_panel)
         return est
@@ -1151,7 +1184,10 @@ class LoupePreviewWidget(QWidget):
         self._show_focus_points = bool(enabled)
         self.btn_toggle_focus_points.blockSignals(True)
         self.btn_toggle_focus_points.setChecked(self._show_focus_points)
-        self.btn_toggle_focus_points.setText("⊕ 对焦点: 开" if self._show_focus_points else "⊕ 对焦点: 关")
+        self.btn_toggle_focus_points.setText("⊕ 对焦点")
+        self.btn_toggle_focus_points.setToolTip(
+            f"相机机内对焦点叠加：{'已开启' if self._show_focus_points else '已关闭'}（点击切换，支持索尼/尼康/佳能/富士等）"
+        )
         self.btn_toggle_focus_points.blockSignals(False)
         self.canvas.set_show_focus_points(self._show_focus_points)
         if self._show_focus_points and self._current_path:
@@ -1166,14 +1202,20 @@ class LoupePreviewWidget(QWidget):
         self.canvas.set_focus_point_size(size)
 
     def _on_focus_overlay_btn_toggled(self, checked: bool) -> None:
-        self.btn_toggle_focus_overlay.setText("🎯 检测框: 开" if checked else "🎯 检测框: 关")
+        self.btn_toggle_focus_overlay.setText("🎯 检测框")
+        self.btn_toggle_focus_overlay.setToolTip(
+            f"对焦检测轮廓框叠加：{'已开启' if checked else '已关闭'}（点击切换）"
+        )
         self.canvas.set_show_focus_eval_overlay(checked)
         self.focus_overlay_toggled.emit(checked)
 
     def set_show_focus_eval_overlay(self, enabled: bool) -> None:
         self.btn_toggle_focus_overlay.blockSignals(True)
         self.btn_toggle_focus_overlay.setChecked(bool(enabled))
-        self.btn_toggle_focus_overlay.setText("🎯 检测框: 开" if enabled else "🎯 检测框: 关")
+        self.btn_toggle_focus_overlay.setText("🎯 检测框")
+        self.btn_toggle_focus_overlay.setToolTip(
+            f"对焦检测轮廓框叠加：{'已开启' if enabled else '已关闭'}（点击切换）"
+        )
         self.btn_toggle_focus_overlay.blockSignals(False)
         self.canvas.set_show_focus_eval_overlay(bool(enabled))
 
@@ -1182,7 +1224,7 @@ class LoupePreviewWidget(QWidget):
 
     def set_focus_eval_busy(self, busy: bool) -> None:
         self.btn_eval_focus.setEnabled(not busy)
-        self.btn_eval_focus.setText("检测中…" if busy else "检测当前图")
+        self.btn_eval_focus.setText("测焦中…" if busy else "测焦")
 
     def _refresh_current_focus_points(self) -> None:
         if not self._show_focus_points or not self._current_path:
@@ -1214,11 +1256,26 @@ class LoupePreviewWidget(QWidget):
         path: Path,
         *,
         fallback_thumb: str | None = None,
+        force_reload: bool = False,
     ) -> None:
+        new_path = str(path)
+        prev_path = self._current_path
+        # Avoid resetting zoom/pan when refreshing metadata in-place for the already-displayed photo
+        if (
+            not force_reload
+            and prev_path == new_path
+            and self.canvas._full_qimage is not None
+            and not self.canvas._full_qimage.isNull()
+            and os.path.exists(new_path)
+        ):
+            self._refresh_current_focus_points()
+            return
+
         self._request_id += 1
         req_id = self._request_id
-        prev_path = self._current_path
-        self._current_path = str(path)
+        self._current_path = new_path
+        self._pending_auto_exposure = False
+        self._deferred_full_qimage = None
         if prev_path != self._current_path:
             self.canvas.clear_crop_region()
             if not self.exposure_overlay.keep_across_photos() and not self.exposure_overlay.current_params().is_identity:
@@ -1229,6 +1286,7 @@ class LoupePreviewWidget(QWidget):
             self._active_worker.cancel()
 
         if not os.path.exists(self._current_path):
+            self.canvas.clear_image()
             self.lbl_info.setText(f"原文件不存在: {path.name}")
             self.lbl_res_badge.clear()
             self.lbl_res_badge.setVisible(False)
@@ -1238,8 +1296,23 @@ class LoupePreviewWidget(QWidget):
         if self._current_path in self._full_res_cache:
             cached_qimg = self._full_res_cache[self._current_path]
             self._full_res_cache.move_to_end(self._current_path)
+            if getattr(self, "_defer_full_commit", False):
+                self._deferred_full_qimage = cached_qimg
+                if fallback_thumb and os.path.exists(fallback_thumb):
+                    try:
+                        if os.path.getsize(fallback_thumb) < 1_500_000:
+                            quick_pix = QPixmap(fallback_thumb)
+                            if not quick_pix.isNull():
+                                self.canvas.set_placeholder_pixmap(quick_pix)
+                    except OSError:
+                        pass
+                return
             self._apply_loaded_image(cached_qimg)
             return
+
+        # Clear any previous photo immediately so auto-exposure or failed loads never analyze a stale frame
+        if prev_path != self._current_path:
+            self.canvas.clear_image()
 
         # Instant placeholder from cached thumbnail while full-res loads off-thread
         if fallback_thumb and os.path.exists(fallback_thumb):
@@ -1272,10 +1345,24 @@ class LoupePreviewWidget(QWidget):
             for key in [k for k in self._full_res_cache if k in paths]:
                 self._full_res_cache.pop(key, None)
 
+    def set_transition_deferral(self, enabled: bool) -> None:
+        """Defer heavy 24MP SmoothTransformation commits while HeroTransitionOverlay is flying."""
+        flag = bool(enabled)
+        self._defer_full_commit = flag
+        if not flag:
+            pending = getattr(self, "_deferred_full_qimage", None)
+            self._deferred_full_qimage = None
+            if pending is not None and not pending.isNull():
+                self._apply_loaded_image(pending)
+
     def _apply_loaded_image(self, qimg: QImage) -> None:
         self.canvas.set_full_image(qimg)
         self.lbl_res_badge.clear()
         self.lbl_res_badge.setVisible(False)
+        if self._pending_auto_exposure:
+            self._pending_auto_exposure = False
+            est = self.canvas.estimate_auto_exposure()
+            self.set_exposure_boost(est, open_panel=True)
 
     def _on_high_res_loaded(
         self,
@@ -1292,10 +1379,15 @@ class LoupePreviewWidget(QWidget):
         self._full_res_cache.move_to_end(file_path)
         while len(self._full_res_cache) > self._MAX_RAM_CACHE:
             self._full_res_cache.popitem(last=False)
+        if getattr(self, "_defer_full_commit", False):
+            self._deferred_full_qimage = qimg
+            return
         self._apply_loaded_image(qimg)
 
     def _on_load_failed(self, req_id: int, file_path: str, err: str) -> None:
         if req_id == self._request_id and file_path == self._current_path:
+            self._pending_auto_exposure = False
+            self.canvas.clear_image()
             self.lbl_res_badge.clear()
             self.lbl_res_badge.setVisible(False)
             self.lbl_info.setText(f"加载预览失败: {err}")

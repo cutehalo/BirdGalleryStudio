@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from bird_gallery.config import (
     ALL_SUPPORTED_EXTENSIONS,
@@ -136,6 +136,17 @@ def _load_raw_full(path: Path) -> Image.Image:
         return Image.fromarray(rgb).convert("RGB")
 
 
+def _apply_libraw_flip(img: Image.Image, flip: int) -> Image.Image:
+    """Apply LibRaw orientation flip (3=180°, 5=90° CCW, 6=90° CW) when thumbnail lacks EXIF rotation."""
+    if flip == 3:
+        return img.transpose(Image.Transpose.ROTATE_180)
+    if flip == 5:
+        return img.transpose(Image.Transpose.ROTATE_90)
+    if flip == 6:
+        return img.transpose(Image.Transpose.ROTATE_270)
+    return img
+
+
 def _load_raw_preview(path: Path) -> Image.Image:
     try:
         import rawpy
@@ -145,15 +156,31 @@ def _load_raw_preview(path: Path) -> Image.Image:
         ) from exc
 
     with rawpy.imread(str(path)) as raw:
+        flip = int(getattr(getattr(raw, "sizes", None), "flip", 0) or 0)
         try:
             thumb = raw.extract_thumb()
             if thumb.format == rawpy.ThumbFormat.JPEG:
                 with Image.open(io.BytesIO(thumb.data)) as img:
-                    oriented = ImageOps.exif_transpose(img)
+                    try:
+                        exif_ori = int(img.getexif().get(274, 1) or 1)
+                    except Exception:
+                        exif_ori = 1
+                    img.load()
+                    if exif_ori > 1:
+                        oriented = ImageOps.exif_transpose(img)
+                    else:
+                        oriented = _apply_libraw_flip(img, flip)
                     return oriented.convert("RGB")
             if thumb.format == rawpy.ThumbFormat.BITMAP:
-                return Image.fromarray(thumb.data).convert("RGB")
-        except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError):
+                bmp = Image.fromarray(thumb.data).convert("RGB")
+                return _apply_libraw_flip(bmp, flip)
+        except (
+            rawpy.LibRawNoThumbnailError,
+            rawpy.LibRawUnsupportedThumbnailError,
+            UnidentifiedImageError,
+            OSError,
+            ValueError,
+        ):
             pass
 
         # Fallback: fast half-size demosaic with camera white balance
@@ -199,13 +226,25 @@ def _parse_gps_dms(values: object, ref: str) -> float | None:
 def _normalize_exif_datetime(raw_value: str | None) -> str | None:
     if not raw_value:
         return None
-    cleaned = raw_value.strip()
-    # EXIF format is typically "YYYY:MM:DD HH:MM:SS"
-    if len(cleaned) >= 19 and cleaned[4] == ":" and cleaned[7] == ":":
-        return f"{cleaned[0:4]}-{cleaned[5:7]}-{cleaned[8:10]}T{cleaned[11:19]}"
-    if len(cleaned) >= 10 and cleaned[4] == ":" and cleaned[7] == ":":
-        return f"{cleaned[0:4]}-{cleaned[5:7]}-{cleaned[8:10]}"
-    return cleaned
+    cleaned = raw_value.replace("\x00", "").strip()
+    if not cleaned:
+        return None
+    # EXIF format is typically "YYYY:MM:DD HH:MM:SS" (or ISO with space "YYYY-MM-DD HH:MM:SS")
+    m = re.match(
+        r"^(\d{4})[:\-](\d{2})[:\-](\d{2})(?:[T\s]+(\d{2}):(\d{2}):(\d{2}))?",
+        cleaned,
+    )
+    if not m:
+        return None
+    yr, mo, dy, hh, mm, ss = m.groups()
+    if yr == "0000" or mo == "00" or dy == "00":
+        return None
+    iso_str = f"{yr}-{mo}-{dy}T{hh}:{mm}:{ss}" if hh is not None else f"{yr}-{mo}-{dy}"
+    try:
+        datetime.fromisoformat(iso_str)
+    except ValueError:
+        return None
+    return iso_str
 
 
 def derive_taken_date(exif_taken_at: str | None, file_mtime: float) -> str:

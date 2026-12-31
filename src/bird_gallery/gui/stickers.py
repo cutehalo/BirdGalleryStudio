@@ -268,6 +268,8 @@ class StickerIconProvider:
                         return icon
 
             # Legacy fallback: individual mini_stickers directory (if present)
+            from PIL import Image
+
             for mdir in self._mini_dirs:
                 mcand = mdir / f"{stem}.webp"
                 if mcand.is_file():

@@ -851,7 +851,17 @@ class FootprintReportDialog(QDialog):
         if box.clickedButton() == btn_open:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(saved.parent)))
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _teardown(self) -> None:
+        if getattr(self, "_teardown_done", False):
+            return
+        self._teardown_done = True
         self._save_poster_prefs()
         self.map_widget.shutdown()
+
+    def done(self, result: int) -> None:
+        self._teardown()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._teardown()
         super().closeEvent(event)

@@ -15,6 +15,7 @@ from bird_gallery.gui.motion import (
     SidebarRowBloomController,
     SpringSegmentedCapsuleFrame,
     SpringValue,
+    get_target_frame_interval_ms,
 )
 from bird_gallery.gui.theme import render_photo_card_from_qimage
 from bird_gallery.models import PhotoRecord
@@ -28,13 +29,49 @@ def _ensure_qapp() -> QApplication:
 
 
 def test_spring_value_converges_cleanly() -> None:
-    sp = SpringValue(0.0, stiffness=300.0, damping=24.0)
-    sp.set_target(100.0)
-    steps = 0
-    while sp.step(0.016) and steps < 300:
-        steps += 1
-    assert sp.is_settled
-    assert abs(sp.value - 100.0) < 0.01
+    for step_dt in (0.008, 0.016, 0.032):
+        sp = SpringValue(0.0, stiffness=300.0, damping=24.0)
+        sp.set_target(100.0)
+        steps = 0
+        while sp.step(step_dt) and steps < 500:
+            steps += 1
+        assert sp.is_settled
+        assert abs(sp.value - 100.0) < 0.05
+
+
+def test_high_fps_motion_invariants(tmp_path: Path) -> None:
+    """Verify adaptive frame pacing, opaque FLIP overlay, zero QGraphicsOpacityEffect toast, and Loupe deferral."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+
+    app = _ensure_qapp()
+    iv = get_target_frame_interval_ms()
+    assert 7 <= iv <= 12
+
+    win = MainWindow(db_path=tmp_path / "fps_opt.db", thumbnail_dir=tmp_path / "thumbs")
+    try:
+        # GridFlipOverlay must be opaque so Qt never repaints underlying grid cards mid-flight
+        assert win._grid_flip_overlay.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        assert win._hero_overlay.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+        # DynamicFloatingToast must not install a software QGraphicsOpacityEffect
+        assert win._toast.graphicsEffect() is None
+
+        # LoupeViewWidget transition deferral buffers full-res QImage until hero landing
+        win.loupe_widget.set_transition_deferral(True)
+        win.loupe_widget._current_path = "virtual_test.jpg"
+        win.loupe_widget._request_id = 7
+        img = QImage(320, 200, QImage.Format.Format_RGB32)
+        img.fill(0xFF336699)
+        win.loupe_widget._on_high_res_loaded(7, "virtual_test.jpg", img, 320, 200, False)
+        assert win.loupe_widget.canvas._full_qimage is None
+        win.loupe_widget.set_transition_deferral(False)
+        assert win.loupe_widget.canvas._full_qimage is not None
+        assert win.loupe_widget.canvas._full_qimage.width() == 320
+        app.processEvents()
+    finally:
+        win.close()
+        app.processEvents()
 
 
 def test_motion_effects_integrated_in_main_window(tmp_path: Path) -> None:

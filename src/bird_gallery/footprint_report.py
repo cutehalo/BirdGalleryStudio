@@ -198,10 +198,31 @@ def _resolve_spot_coords(
     return (None, None)
 
 
-def build_birding_report(db: GalleryDatabase, year: str | None = None) -> BirdingReportData:
+def build_birding_report(
+    db: GalleryDatabase,
+    year: str | None = None,
+    taxonomy=None,
+) -> BirdingReportData:
     """Aggregate complete birding footprint & annual Big-Year analytics from SQLite."""
+    from bird_gallery.taxonomy import TAXONOMY_STANDARD_AVILIST, TAXONOMY_STANDARD_SETTING_KEY, TaxonomyMapper
+
     year_filter = (year or "").strip() or None
-    custom_covers = db.list_species_covers()
+    if taxonomy is None:
+        saved_std = db.get_setting(TAXONOMY_STANDARD_SETTING_KEY, TAXONOMY_STANDARD_AVILIST) or TAXONOMY_STANDARD_AVILIST
+        taxonomy = TaxonomyMapper(display_standard=saved_std)
+
+    def _canon_sp(raw_cn: str, raw_sci: str = "") -> str:
+        s = (raw_cn or "").strip()
+        if not s:
+            return ""
+        return taxonomy.display_name_for(s, raw_sci) or s
+
+    raw_custom_covers = db.list_species_covers()
+    custom_covers: dict[str, int] = {}
+    for raw_cov_cn, cov_pid in raw_custom_covers.items():
+        ccn = _canon_sp(raw_cov_cn)
+        if ccn and (ccn not in custom_covers or raw_cov_cn == ccn):
+            custom_covers[ccn] = cov_pid
 
     # Load all active photos, species links, checklists, and favorite locations
     with db.connect() as conn:
@@ -219,7 +240,7 @@ def build_birding_report(db: GalleryDatabase, year: str | None = None) -> Birdin
 
         ps_rows = conn.execute(
             """
-            SELECT ps.photo_id, ps.common_name_cn
+            SELECT ps.photo_id, ps.common_name_cn, ps.scientific_name
             FROM photo_species ps
             JOIN photos p ON p.id = ps.photo_id
             WHERE p.is_rejected = 0 AND ps.common_name_cn != ''
@@ -235,7 +256,7 @@ def build_birding_report(db: GalleryDatabase, year: str | None = None) -> Birdin
 
         cli_rows = conn.execute(
             """
-            SELECT checklist_id, common_name_cn
+            SELECT checklist_id, common_name_cn, scientific_name
             FROM birding_checklist_items
             WHERE common_name_cn != ''
             """
@@ -264,11 +285,15 @@ def build_birding_report(db: GalleryDatabase, year: str | None = None) -> Birdin
 
     species_by_photo: dict[int, list[str]] = defaultdict(list)
     for ps in ps_rows:
-        species_by_photo[int(ps["photo_id"])].append(str(ps["common_name_cn"]).strip())
+        csp = _canon_sp(str(ps["common_name_cn"]), str(ps["scientific_name"] or ""))
+        if csp and csp not in species_by_photo[int(ps["photo_id"])]:
+            species_by_photo[int(ps["photo_id"])].append(csp)
 
     species_by_cl: dict[int, list[str]] = defaultdict(list)
     for cli in cli_rows:
-        species_by_cl[int(cli["checklist_id"])].append(str(cli["common_name_cn"]).strip())
+        csp = _canon_sp(str(cli["common_name_cn"]), str(cli["scientific_name"] or ""))
+        if csp and csp not in species_by_cl[int(cli["checklist_id"])]:
+            species_by_cl[int(cli["checklist_id"])].append(csp)
 
     # Discover all years & earliest lifer dates across ALL history
     years_set: set[str] = set()

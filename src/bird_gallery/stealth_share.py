@@ -188,9 +188,9 @@ def compute_smart_bird_crop_norm(
     need_w = min(1.0, max(0.28, bw * 2.05))
     need_h = min(1.0, max(0.28, bh * 2.05))
     if (need_w * img_ar) / max(1e-5, need_h) < ar:
-        need_w = min(1.0, need_h * (ar / img_ar))
+        need_w = need_h * (ar / img_ar)
     else:
-        need_h = min(1.0, need_w * (img_ar / ar))
+        need_h = need_w * (img_ar / ar)
     # Re-enforce exact aspect ratio within [0, 1] bounds
     if need_w > 1.0:
         need_w = 1.0
@@ -376,8 +376,10 @@ def build_sanitized_exif_bytes(
     source_path: str | Path | None,
     options: StealthShareOptions,
 ) -> bytes | None:
-    """Construct a brand-new sanitized EXIF payload with 100% zero GPS or serial leakage."""
-    if not options.keep_safe_exif or source_path is None:
+    """Construct a brand-new sanitized EXIF payload with proper Exif Sub-IFD (0x8769) structure."""
+    if source_path is None:
+        return None
+    if not options.keep_safe_exif and options.strip_gps and options.strip_serial:
         return None
     p = Path(source_path)
     if not p.exists():
@@ -388,28 +390,62 @@ def build_sanitized_exif_bytes(
             if not src_exif:
                 return None
             clean = Image.Exif()
-            # Top-level safe tags (Make, Model)
-            for tag_id in (271, 272):
-                val = src_exif.get(tag_id)
-                if val is not None:
-                    clean[tag_id] = val
-            # Exif Sub-IFD safe optical tags (ExposureTime, FNumber, ISO, FocalLength, LensModel)
             try:
-                sub = src_exif.get_ifd(0x8769)
+                src_sub = src_exif.get_ifd(0x8769)
             except Exception:
-                sub = {}
-            if sub:
+                src_sub = {}
+
+            if options.keep_safe_exif:
+                # Top-level IFD0 safe tags (Make, Model)
+                for tag_id in (271, 272):
+                    val = src_exif.get(tag_id)
+                    if val is not None:
+                        clean[tag_id] = val
+                # Exif Sub-IFD (0x8769) safe optical tags (ExposureTime, FNumber, ISO, FocalLength, LensModel)
+                clean_sub = clean.get_ifd(0x8769)
                 for tag_id in _SAFE_OPTICAL_EXIF_TAGS:
                     if tag_id in (271, 272) or tag_id in _FORBIDDEN_PRIVACY_TAGS:
                         continue
-                    val = sub.get(tag_id)
+                    val = src_sub.get(tag_id) if src_sub else None
+                    if val is None:
+                        val = src_exif.get(tag_id)
                     if val is not None:
-                        clean[tag_id] = val
-            # Explicitly assert no GPSInfo or serials ever enter clean EXIF
-            for bad in _FORBIDDEN_PRIVACY_TAGS:
+                        clean_sub[tag_id] = val
+
+            # Optional serial retention ONLY when user explicitly unchecked strip_serial
+            if not options.strip_serial:
+                clean_sub = clean.get_ifd(0x8769)
+                for serial_tag in (42033, 42037):
+                    val = (src_sub.get(serial_tag) if src_sub else None) or src_exif.get(serial_tag)
+                    if val is not None:
+                        clean_sub[serial_tag] = val
+
+            # Optional GPS retention ONLY when user explicitly unchecked strip_gps
+            if not options.strip_gps:
+                try:
+                    src_gps = src_exif.get_ifd(0x8825)
+                except Exception:
+                    src_gps = {}
+                if src_gps:
+                    clean_gps = clean.get_ifd(0x8825)
+                    for k, v in src_gps.items():
+                        clean_gps[k] = v
+
+            # Enforce privacy shield explicitly
+            if options.strip_gps and 34853 in clean:
+                del clean[34853]
+            if options.strip_serial:
+                for bad in (37500, 42033, 42037):
+                    if bad in clean:
+                        del clean[bad]
+                    if 0x8769 in clean and isinstance(clean.get_ifd(0x8769), dict):
+                        clean.get_ifd(0x8769).pop(bad, None)
+            for bad in (315, 33432, 40093, 270):
                 if bad in clean:
                     del clean[bad]
-            return clean.tobytes() if len(clean) > 0 else None
+
+            has_any = len(clean) > 0 or bool(clean.get_ifd(0x8769)) or (not options.strip_gps and bool(clean.get_ifd(0x8825)))
+            return clean.tobytes() if has_any else None
     except Exception:
         return None
 
@@ -460,12 +496,10 @@ def encode_stealth_jpeg_bytes(
 def load_source_pil_for_share(file_path: str | Path) -> Image.Image:
     """Load full-resolution sRGB PIL image (supports both standard images and camera RAW via image_io)."""
     p = Path(file_path)
-    ext = p.suffix.lower()
-    raw_exts = {".arw", ".cr2", ".cr3", ".nef", ".nrw", ".raf", ".orf", ".rw2", ".dng", ".pef"}
-    if ext in raw_exts:
-        from bird_gallery.image_io import open_image_rgb
+    from bird_gallery.image_io import is_raw_file, load_preview_image
 
-        return open_image_rgb(p)
+    if is_raw_file(p):
+        return load_preview_image(p, max_edge=None, full_raw=True)
     with Image.open(p) as im:
         oriented = ImageOps.exif_transpose(im)
         return convert_image_to_srgb(oriented)

@@ -16,6 +16,7 @@ from PySide6.QtCore import QElapsedTimer, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
+from bird_gallery.gui.motion import sync_timer_to_screen
 from bird_gallery.gui.theme import get_active_theme
 
 
@@ -34,9 +35,9 @@ def compute_aspect_fit_rect(container: QRectF, img_w: int, img_h: int, *, margin
 
 
 class HeroTransitionOverlay(QWidget):
-    """Opaque top-layer morph overlay covering a center workspace widget at ~1ms/frame."""
+    """Opaque top-layer morph overlay covering a center workspace widget at 60–144 FPS."""
 
-    MAX_FLIGHT_PX = 640
+    MAX_FLIGHT_PX = 720
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -53,19 +54,20 @@ class HeroTransitionOverlay(QWidget):
         self._end_rect = QRectF()
         self._start_radius = 10.0
         self._end_radius = 3.0
-        self._duration_ms = 175
+        self._duration_ms = 205
         self._pulse_ms = 0
         self._pulse_color: QColor | None = None
         self._on_finished: Callable[[], None] | None = None
 
-        self._clock_armed = False
+        self._first_tick_pending = False
         self._progress = 0.0
         self._pulse_progress = 0.0
         self._in_pulse = False
+        self._last_dirty_rect: QRect | None = None
         self._clock = QElapsedTimer()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(16)
+        self._timer.setInterval(12)
         self._timer.timeout.connect(self._tick)
 
     @property
@@ -78,12 +80,28 @@ class HeroTransitionOverlay(QWidget):
         self._pixmap = None
         self._backdrop_pm = None
         self._in_pulse = False
-        self._clock_armed = False
+        self._first_tick_pending = False
+        self._last_dirty_rect = None
         self.setVisible(False)
         cb = self._on_finished
         self._on_finished = None
         if was_running and cb is not None:
             cb()
+
+    def _bounds_for_progress(self, t: float) -> QRect:
+        eased = 1.0 - (1.0 - max(0.0, min(1.0, t))) ** 4
+        sr = self._start_rect
+        er = self._end_rect
+        r = QRectF(
+            sr.x() + (er.x() - sr.x()) * eased,
+            sr.y() + (er.y() - sr.y()) * eased,
+            sr.width() + (er.width() - sr.width()) * eased,
+            sr.height() + (er.height() - sr.height()) * eased,
+        )
+        return r.adjusted(-10.0, -10.0, 10.0, 18.0).toAlignedRect()
+
+    def _bounds_for_pulse(self) -> QRect:
+        return self._end_rect.adjusted(-12.0, -12.0, 12.0, 12.0).toAlignedRect()
 
     def start_morph(
         self,
@@ -93,13 +111,13 @@ class HeroTransitionOverlay(QWidget):
         *,
         start_radius: float = 10.0,
         end_radius: float = 3.0,
-        duration_ms: int = 175,
+        duration_ms: int = 205,
         scrim_alpha: float = 0.25,
         landing_pulse: bool = False,
         solid_backdrop: bool = False,
         on_finished: Callable[[], None] | None = None,
     ) -> bool:
-        """Launch an opaque, zero-repaint single-pixmap flight from *start_rect* to *end_rect*."""
+        """Launch an opaque, dirty-rect high-FPS single-pixmap flight from *start_rect* to *end_rect*."""
         parent = self.parentWidget()
         if parent is None or pixmap.isNull():
             if on_finished is not None:
@@ -116,13 +134,13 @@ class HeroTransitionOverlay(QWidget):
         self._timer.stop()
         self._on_finished = on_finished
 
-        # Pre-scale flying pixmap ONCE to <= 640px so every paintEvent is sub-millisecond
+        # Pre-scale flying pixmap ONCE with SmoothTransformation so every frame is crisp & sub-millisecond
         if pixmap.width() > self.MAX_FLIGHT_PX or pixmap.height() > self.MAX_FLIGHT_PX:
             self._pixmap = pixmap.scaled(
                 self.MAX_FLIGHT_PX,
                 self.MAX_FLIGHT_PX,
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.FastTransformation,
+                Qt.TransformationMode.SmoothTransformation,
             )
         else:
             self._pixmap = pixmap
@@ -143,56 +161,71 @@ class HeroTransitionOverlay(QWidget):
         self._end_rect = er
         self._start_radius = float(start_radius)
         self._end_radius = float(end_radius)
-        self._duration_ms = max(80, int(duration_ms))
-        self._pulse_ms = 170 if landing_pulse else 0
+        self._duration_ms = max(90, int(duration_ms))
+        self._pulse_ms = 165 if landing_pulse else 0
 
         self._progress = 0.0
         self._pulse_progress = 0.0
         self._in_pulse = False
-        self._clock_armed = True
+        self._first_tick_pending = True
+        self._last_dirty_rect = self._bounds_for_progress(0.0)
 
         self.setGeometry(parent.rect())
         self.setVisible(True)
         self.raise_()
+        sync_timer_to_screen(self._timer, self)
         self._clock.start()
         self._timer.start()
         self.update()
         return True
 
     def _tick(self) -> None:
-        if self._clock_armed:
-            # First timer tick right after start: anchor clock so setup time doesn't skip early frames
-            self._clock.start()
-            self._clock_armed = False
-            self.update()
-            return
+        elapsed_ms = self._clock.nsecsElapsed() * 1e-6
+        if self._first_tick_pending:
+            self._first_tick_pending = False
+            # Never waste a duplicate 0.0 frame, and never jump past frame 1 if OS delayed first wakeup
+            if elapsed_ms > 32.0:
+                elapsed_ms = float(self._timer.interval())
+                self._clock.start()
 
-        elapsed = self._clock.elapsed()
+        prev_dirty = self._last_dirty_rect
         if not self._in_pulse:
-            t = min(1.0, elapsed / float(self._duration_ms))
+            t = min(1.0, elapsed_ms / float(self._duration_ms))
             self._progress = t
             if t >= 1.0:
                 if self._pulse_ms > 0:
                     self._in_pulse = True
                     self._pulse_progress = 0.0
                     self._clock.start()
+                    cur_dirty = self._bounds_for_pulse()
                 else:
                     self._finish()
                     return
+            else:
+                cur_dirty = self._bounds_for_progress(t)
         else:
-            pt = min(1.0, elapsed / float(self._pulse_ms))
+            pt = min(1.0, elapsed_ms / float(self._pulse_ms))
             self._pulse_progress = pt
             if pt >= 1.0:
                 self._finish()
                 return
-        self.update()
+            cur_dirty = self._bounds_for_pulse()
+
+        self._last_dirty_rect = cur_dirty
+        dirty = cur_dirty if prev_dirty is None else prev_dirty.united(cur_dirty)
+        clipped = dirty.intersected(self.rect())
+        if not clipped.isEmpty():
+            self.update(clipped)
+        else:
+            self.update()
 
     def _finish(self) -> None:
         self._timer.stop()
         self._pixmap = None
         self._backdrop_pm = None
         self._in_pulse = False
-        self._clock_armed = False
+        self._first_tick_pending = False
+        self._last_dirty_rect = None
         self.setVisible(False)
         cb = self._on_finished
         self._on_finished = None
@@ -204,11 +237,20 @@ class HeroTransitionOverlay(QWidget):
             return
 
         painter = QPainter(self)
-        # 1. Opaque backdrop blit (single memcpy or solid fill — zero underlying widget repaint!)
+        dirty_rect = event.rect()
+
+        # 1. Dirty-rect opaque backdrop blit (only copies the changed strip, never the full 4K window!)
         if self._backdrop_pm is not None:
-            painter.drawPixmap(0, 0, self._backdrop_pm)
+            dpr = max(1.0, float(self._backdrop_pm.devicePixelRatio()))
+            src = QRectF(
+                dirty_rect.x() * dpr,
+                dirty_rect.y() * dpr,
+                dirty_rect.width() * dpr,
+                dirty_rect.height() * dpr,
+            )
+            painter.drawPixmap(QRectF(dirty_rect), self._backdrop_pm, src)
         elif self._backdrop_fill is not None:
-            painter.fillRect(self.rect(), self._backdrop_fill)
+            painter.fillRect(dirty_rect, self._backdrop_fill)
 
         if self._in_pulse:
             if self._pulse_color is not None:
@@ -224,7 +266,7 @@ class HeroTransitionOverlay(QWidget):
             return
 
         t = self._progress
-        eased = 1.0 - (1.0 - t) ** 3
+        eased = 1.0 - (1.0 - t) ** 4
 
         sr = self._start_rect
         er = self._end_rect

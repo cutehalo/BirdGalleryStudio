@@ -59,6 +59,11 @@ class _ArchiveScanWorker(QThread):
         self.root_folder = root_folder
         self.match_species = match_species
         self.match_location = match_location
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self.requestInterruption()
 
     def run(self) -> None:
         try:
@@ -70,11 +75,13 @@ class _ArchiveScanWorker(QThread):
                 self.root_folder,
                 match_species=self.match_species,
                 match_location=self.match_location,
-                on_progress=lambda cur, tot, fp: self.progress_changed.emit(cur, tot, fp.name),
+                on_progress=lambda cur, tot, fp: None if self._cancelled else self.progress_changed.emit(cur, tot, fp.name),
             )
-            self.scan_finished.emit(items)
+            if not self._cancelled:
+                self.scan_finished.emit(items)
         except Exception as exc:
-            self.scan_failed.emit(str(exc))
+            if not self._cancelled:
+                self.scan_failed.emit(str(exc))
 
 
 class _ArchiveCommitWorker(QThread):
@@ -101,6 +108,11 @@ class _ArchiveCommitWorker(QThread):
         self.apply_species = apply_species
         self.apply_location = apply_location
         self.default_album_id = default_album_id
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self.requestInterruption()
 
     def run(self) -> None:
         try:
@@ -114,12 +126,14 @@ class _ArchiveCommitWorker(QThread):
                 apply_species=self.apply_species,
                 apply_location=self.apply_location,
                 default_album_id=self.default_album_id,
-                on_progress=lambda cur, tot, fp: self.progress_changed.emit(cur, tot, fp.name),
-                should_cancel=self.isInterruptionRequested,
+                on_progress=lambda cur, tot, fp: None if self._cancelled else self.progress_changed.emit(cur, tot, fp.name),
+                should_cancel=lambda: self._cancelled or self.isInterruptionRequested(),
             )
-            self.commit_finished.emit(summary)
+            if not self._cancelled:
+                self.commit_finished.emit(summary)
         except Exception as exc:
-            self.commit_failed.emit(str(exc))
+            if not self._cancelled:
+                self.commit_failed.emit(str(exc))
 
 
 class ArchiveImportDialog(QDialog):
@@ -375,3 +389,11 @@ class ArchiveImportDialog(QDialog):
         self.btn_commit.setEnabled(True)
         self.btn_pick_folder.setEnabled(True)
         QMessageBox.critical(self, "入库归档失败", err)
+
+    def done(self, result: int) -> None:
+        self._tracker.shutdown(1200)
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._tracker.shutdown(1200)
+        super().closeEvent(event)

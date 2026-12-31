@@ -621,23 +621,31 @@ class BirdTraceClassifier:
 _CACHE_LOCK = threading.Lock()
 _CACHED_CLASSIFIER: BirdTraceClassifier | None = None
 _CACHED_DIR: Path | None = None
+_CACHED_STD: str | None = None
 
 
 def get_cached_classifier(
     data_dir: str | Path | None = None,
     taxonomy: TaxonomyMapper | None = None,
 ) -> BirdTraceClassifier:
-    global _CACHED_CLASSIFIER, _CACHED_DIR
+    global _CACHED_CLASSIFIER, _CACHED_DIR, _CACHED_STD
     model_dir = resolve_birdtrace_model_dir(data_dir)
+    req_std = getattr(taxonomy, "display_standard", None) if taxonomy is not None else None
     with _CACHE_LOCK:
         if _CACHED_CLASSIFIER is None or _CACHED_DIR != model_dir:
             _CACHED_CLASSIFIER = BirdTraceClassifier(model_dir, taxonomy=taxonomy)
             _CACHED_DIR = model_dir
+            _CACHED_STD = req_std
+        elif taxonomy is not None and req_std is not None and req_std != _CACHED_STD:
+            _CACHED_CLASSIFIER._taxonomy = taxonomy
+            _CACHED_CLASSIFIER._build_taxonomy_alignment()
+            _CACHED_STD = req_std
         return _CACHED_CLASSIFIER
 
 
 def clear_cached_classifier() -> None:
-    global _CACHED_CLASSIFIER, _CACHED_DIR
+    global _CACHED_CLASSIFIER, _CACHED_DIR, _CACHED_STD
     with _CACHE_LOCK:
         _CACHED_CLASSIFIER = None
         _CACHED_DIR = None
+        _CACHED_STD = None

@@ -312,12 +312,11 @@ def sync_edited_derivatives(
             cand_norm = os.path.normcase(os.path.abspath(str(cand)))
             if cand_norm in source_paths_norm:
                 continue
-            # If a pre-launch snapshot was provided, skip files that already existed before editing
-            # unless the file was modified after the source photo and is not yet linked!
+            # If a pre-launch snapshot was provided, skip ALL files that already existed before editing
+            if cand_norm in preexisting_norm:
+                continue
             existing_rec = db.get_photo_by_path(str(cand))
             if existing_rec is not None and existing_rec.photo_id in edited_to_source:
-                continue
-            if existing_rec is not None and cand_norm in preexisting_norm:
                 continue
 
             matched_src: PhotoRecord | None = None
@@ -327,6 +326,29 @@ def sync_edited_derivatives(
                     break
             if matched_src is None:
                 continue
+
+            # During manual scan (no pre-launch snapshot), do not falsely link camera-native RAW+JPG
+            # sidecars (exact same stem, shot at the same timestamp with matching mtime) as edited outputs.
+            if (
+                known_preexisting_paths is None
+                and matched_src.is_raw
+                and cand.stem.lower() == Path(matched_src.file_path).stem.lower()
+            ):
+                try:
+                    cand_mtime = cand.stat().st_mtime
+                except OSError:
+                    cand_mtime = 0.0
+                src_mtime = float(matched_src.file_mtime or 0.0)
+                if src_mtime > 0 and cand_mtime > 0 and abs(cand_mtime - src_mtime) <= 10.0:
+                    cand_ta = (existing_rec.exif.taken_at if existing_rec is not None else None) or (
+                        extract_exif(cand, include_makernotes=False).taken_at
+                    )
+                    if (
+                        cand_ta
+                        and matched_src.exif.taken_at
+                        and cand_ta[:19] == matched_src.exif.taken_at[:19]
+                    ):
+                        continue
 
             # Ensure source photo itself is indexed and fetch freshest DB state
             src_ids = catalog.ensure_indexed([matched_src])
@@ -339,19 +361,21 @@ def sync_edited_derivatives(
             if existing_rec is None:
                 try:
                     stat = cand.stat()
+                    thumb_path = None
                     with Image.open(cand) as _im:
-                        w, h = ImageOps.exif_transpose(_im).size
+                        oriented_im = ImageOps.exif_transpose(_im)
+                        w, h = oriented_im.size
+                        try:
+                            thumb_dir = getattr(catalog, "thumbnail_dir", None) or catalog.config.thumbnail_dir
+                            thumb_p = save_thumbnail(oriented_im.convert("RGB"), cand, thumb_dir, max_size=512)
+                            if thumb_p is not None:
+                                thumb_path = str(thumb_p)
+                        except Exception:
+                            thumb_path = None
                     exif = extract_exif(cand)
                     taken_date = (exif.taken_at or "")[:10] or fresh_src.taken_date
                     if not exif.taken_at and fresh_src.exif.taken_at:
                         exif.taken_at = fresh_src.exif.taken_at
-                    thumb_path = None
-                    try:
-                        thumb_p = save_thumbnail(cand, catalog.thumbnail_dir)
-                        if thumb_p is not None:
-                            thumb_path = str(thumb_p)
-                    except Exception:
-                        thumb_path = None
 
                     new_rec = PhotoRecord(
                         file_path=str(cand),

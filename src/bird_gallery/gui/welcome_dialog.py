@@ -71,13 +71,6 @@ class WelcomeGuideDialog(QDialog):
         lbl_title.setObjectName("BannerHeroTitle")
         hero_text_v.addWidget(lbl_title)
 
-        lbl_sub = QLabel(
-            "本地观鸟摄影图库 · 1,416 种中国鸟类个人图鉴 · 观鸟报告与 eBird 热点联动"
-        )
-        lbl_sub.setObjectName("SecondaryBodyLabel")
-        lbl_sub.setWordWrap(True)
-        hero_text_v.addWidget(lbl_sub)
-
         self.lbl_progress = QLabel("")
         self.lbl_progress.setObjectName("AccentPrimaryLabel")
         hero_text_v.addWidget(self.lbl_progress)

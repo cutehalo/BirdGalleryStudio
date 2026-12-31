@@ -293,6 +293,7 @@ class EBirdLocationService:
         *,
         region_filter: str = "",
         limit: int = 60,
+        allow_network: bool = True,
     ) -> list[EBirdHotspot]:
         """Search locally cached eBird hotspots by Chinese/English name, Pinyin initials, province, or L-code."""
         all_items = self.db.load_all_ebird_hotspots(region_filter)
@@ -306,6 +307,8 @@ class EBirdLocationService:
             exact = [h for h in all_items if h.loc_id.upper() == loc_id]
             if exact:
                 return exact
+            if not allow_network:
+                return []
             fetched = self.fetch_hotspot_by_id_or_url(loc_id)
             return [fetched] if fetched else []
 
@@ -391,7 +394,9 @@ class EBirdLocationService:
         """
         self.last_applied_admin: tuple[str, str] = ("", "")
         raw = location_input.strip()
-        if not raw and not override_gps:
+        prov_in_raw = normalize_province_name(province) if province else ""
+        city_in_raw = (city or "").strip()
+        if not raw and not override_gps and not prov_in_raw and not city_in_raw:
             self.db.batch_update_attributes(
                 photo_ids,
                 location_name="",
@@ -400,6 +405,16 @@ class EBirdLocationService:
                 ebird_loc_id="",
             )
             self.last_applied_admin = ("", "")
+            return "", None
+        if not raw and not override_gps and (prov_in_raw or city_in_raw):
+            self.db.batch_update_attributes(
+                photo_ids,
+                location_name="",
+                location_province=prov_in_raw,
+                location_city=city_in_raw,
+                ebird_loc_id="",
+            )
+            self.last_applied_admin = (prov_in_raw, city_in_raw)
             return "", None
 
         # Strip leading markers from autocomplete items like "⭐ 北京·圆明园 [L123456]" or "🧭 Yuanmingyuan [L123456]"

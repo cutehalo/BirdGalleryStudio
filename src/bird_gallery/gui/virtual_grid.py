@@ -362,17 +362,58 @@ class VirtualPhotoListView(QListView):
         vp = self.viewport().rect()
         if vp.width() <= 0 or vp.height() <= 0:
             return (0, min(total - 1, 35))
-        top_idx = self.indexAt(QPoint(16, 16))
-        bot_idx = self.indexAt(QPoint(max(16, vp.width() - 16), max(16, vp.height() - 16)))
-        first_row = top_idx.row() if top_idx.isValid() else 0
-        if bot_idx.isValid():
-            last_row = bot_idx.row()
+
+        gs = self.gridSize()
+        cw = max(40, gs.width()) if gs.width() > 0 else 160
+        ch = max(40, gs.height()) if gs.height() > 0 else 180
+        is_horizontal_strip = (
+            self.viewMode() == QListView.ViewMode.ListMode
+            and self.flow() == QListView.Flow.LeftToRight
+            and not self.isWrapping()
+        )
+        cols = 1 if is_horizontal_strip else max(1, vp.width() // cw)
+
+        # Probe multiple top-left offsets so hitting cell padding/margins never falls back to row 0
+        top_idx = QModelIndex()
+        probe_xs = (16, min(max(16, vp.width() - 8), max(24, cw // 2)))
+        probe_ys = (16, min(max(16, vp.height() - 8), max(24, ch // 2)))
+        for py in probe_ys:
+            for px in probe_xs:
+                cand = self.indexAt(QPoint(px, py))
+                if cand.isValid():
+                    top_idx = cand
+                    break
+            if top_idx.isValid():
+                break
+
+        if top_idx.isValid():
+            first_row = top_idx.row()
+        elif is_horizontal_strip:
+            first_row = min(total - 1, max(0, self.horizontalScrollBar().value() // cw))
         else:
-            # Estimate visible items based on gridSize when bottom-right falls in margin/empty area
-            gs = self.gridSize()
-            cols = max(1, vp.width() // max(40, gs.width())) if gs.width() > 0 else 6
-            rows = max(1, (vp.height() // max(40, gs.height())) + 2) if gs.height() > 0 else 5
-            last_row = min(total - 1, first_row + cols * rows)
+            row_line = max(0, self.verticalScrollBar().value() // ch)
+            first_row = min(total - 1, row_line * cols)
+
+        bot_idx = QModelIndex()
+        bot_xs = (max(16, vp.width() - 16), max(16, vp.width() - max(24, cw // 2)))
+        bot_ys = (max(16, vp.height() - 16), max(16, vp.height() - max(24, ch // 2)))
+        for py in bot_ys:
+            for px in bot_xs:
+                cand = self.indexAt(QPoint(px, py))
+                if cand.isValid():
+                    bot_idx = cand
+                    break
+            if bot_idx.isValid():
+                break
+
+        if bot_idx.isValid():
+            last_row = max(first_row, bot_idx.row())
+        elif is_horizontal_strip:
+            vis_cols = max(1, (vp.width() // cw) + 2)
+            last_row = min(total - 1, first_row + vis_cols)
+        else:
+            vis_rows = max(1, (vp.height() // ch) + 2)
+            last_row = min(total - 1, first_row + cols * vis_rows)
         return (max(0, first_row), min(total - 1, max(first_row, last_row)))
 
     # ---- QListWidget-compatible convenience helpers ----

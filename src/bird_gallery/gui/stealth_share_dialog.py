@@ -803,10 +803,11 @@ class StealthShareDialog(QDialog):
             sharpen_amount=preset.sharpen_amount,
         )
 
+        self._refresh_all_pending = False
         self._preview_debounce = QTimer(self)
         self._preview_debounce.setSingleShot(True)
         self._preview_debounce.setInterval(25)
-        self._preview_debounce.timeout.connect(self._recompute_active_preview)
+        self._preview_debounce.timeout.connect(self._on_preview_debounce_timeout)
 
         self._build_ui()
         apply_window_theme_chrome(self)
@@ -907,7 +908,7 @@ class StealthShareDialog(QDialog):
             strip_row.addWidget(lbl_s)
             for idx, ph in enumerate(self._photos):
                 pb = QPushButton(f"{idx + 1:02d}")
-                pb.setObjectName("SubtleActionBtn")
+                pb.setObjectName("CompactIconBtn")
                 pb.setCheckable(True)
                 pb.setFixedSize(34, 26)
                 pb.setToolTip(ph.file_name)
@@ -952,7 +953,7 @@ class StealthShareDialog(QDialog):
         for b in (self.btn_xhs_detail, self.btn_xhs_disc):
             b.setObjectName("SubtleActionBtn")
             b.setCheckable(True)
-            b.setFixedHeight(24)
+            b.setFixedHeight(26)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             xs_lay.addWidget(b, 1)
         self.btn_xhs_detail.setChecked(True)
@@ -1297,6 +1298,7 @@ class StealthShareDialog(QDialog):
     def _on_option_changed(self) -> None:
         self._sync_options_from_widgets()
         self._refresh_crop_canvas_for_active()
+        self._refresh_all_pending = True
         self._schedule_preview_refresh()
 
     def _sync_options_from_widgets(self) -> None:
@@ -1323,6 +1325,14 @@ class StealthShareDialog(QDialog):
 
     def _schedule_preview_refresh(self) -> None:
         self._preview_debounce.start()
+
+    def _on_preview_debounce_timeout(self) -> None:
+        if self._refresh_all_pending and len(self._photos) > 1:
+            self._refresh_all_pending = False
+            self._recompute_all_previews()
+            return
+        self._refresh_all_pending = False
+        self._recompute_active_preview()
 
     def _recompute_all_previews(self) -> None:
         for idx in range(len(self._photos)):

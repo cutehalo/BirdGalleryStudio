@@ -93,15 +93,16 @@ class SpeciesCoverPickerDialog(QDialog):
         self.photo_list.itemDoubleClicked.connect(self._on_crop_and_apply_clicked)
         root.addWidget(self.photo_list, 1)
 
+        self._species_aliases = self.catalog.taxonomy.aliases_for_cn(species_cn)
         photos = self.catalog.db.query_photos(
             FilterQuery(
                 exact_species_cn=species_cn,
-                exact_species_aliases=self.catalog.taxonomy.aliases_for_cn(species_cn),
+                exact_species_aliases=self._species_aliases,
                 include_rejected=False,
                 limit=500,
             )
         )
-        cover_info = self.catalog.db.get_species_cover_info(species_cn)
+        cover_info = self.catalog.db.get_species_cover_info(species_cn, aliases=self._species_aliases)
         current_cover_id = cover_info[0] if cover_info is not None else None
         self._current_cover_id = current_cover_id
         self._current_cover_crop = cover_info[1] if cover_info is not None else None
@@ -181,7 +182,7 @@ class SpeciesCoverPickerDialog(QDialog):
             return
         pid = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(pid, int):
-            self.catalog.db.set_species_cover(self.species_cn, pid, crop_rect=None)
+            self.catalog.db.set_species_cover(self.species_cn, pid, crop_rect=None, aliases=self._species_aliases)
             self.selected_photo_id = pid
             self.selected_crop = None
             self.accept()
@@ -218,13 +219,13 @@ class SpeciesCoverPickerDialog(QDialog):
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             crop = dlg.selected_crop()
-            self.catalog.db.set_species_cover(self.species_cn, pid, crop_rect=crop)
+            self.catalog.db.set_species_cover(self.species_cn, pid, crop_rect=crop, aliases=self._species_aliases)
             self.selected_photo_id = pid
             self.selected_crop = crop
             self.accept()
 
     def _on_reset_clicked(self) -> None:
-        self.catalog.db.clear_species_cover(self.species_cn)
+        self.catalog.db.clear_species_cover(self.species_cn, aliases=self._species_aliases)
         self.cleared_custom = True
         self.accept()
 
@@ -831,11 +832,12 @@ class FieldGuideView(QWidget):
             act_cover.triggered.connect(lambda: self.open_cover_picker(species_cn))
             menu.addAction(act_cover)
 
-            if self.catalog.db.get_species_cover_photo_id(species_cn) is not None:
+            sp_aliases = self.catalog.taxonomy.aliases_for_cn(species_cn)
+            if self.catalog.db.get_species_cover_photo_id(species_cn, aliases=sp_aliases) is not None:
                 act_reset_cover = QAction(f"↺ 恢复「{species_cn}」默认封面", self)
 
                 def _reset_cover() -> None:
-                    self.catalog.db.clear_species_cover(species_cn)
+                    self.catalog.db.clear_species_cover(species_cn, aliases=sp_aliases)
                     self.invalidate_cache()
                     self.refresh()
 

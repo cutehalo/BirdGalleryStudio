@@ -66,17 +66,13 @@ def resolve_photo_species_info(
     order_cn = (photo.primary_order_cn or "").strip()
     family_cn = (photo.primary_family_cn or "").strip()
 
-    if taxonomy is not None and (not order_cn or not family_cn or not sp_cn or not sp_sci):
+    if taxonomy is not None:
         taxon = (taxonomy.lookup(sp_sci) if sp_sci else None) or (taxonomy.lookup_by_cn(sp_cn) if sp_cn else None)
         if taxon is not None:
-            if not sp_cn:
-                sp_cn = taxon.common_name_cn
-            if not sp_sci:
-                sp_sci = taxon.scientific_name
-            if not order_cn:
-                order_cn = taxon.order_cn
-            if not family_cn:
-                family_cn = taxon.family_cn
+            sp_cn = taxon.common_name_cn or sp_cn
+            sp_sci = taxon.scientific_name or sp_sci
+            order_cn = taxon.order_cn or order_cn
+            family_cn = taxon.family_cn or family_cn
 
     if not sp_cn:
         sp_cn = sp_sci

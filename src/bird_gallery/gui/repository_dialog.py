@@ -457,8 +457,12 @@ class RepositoryDialog(QDialog):
                 self.edit_root_dir.setText(chosen)
 
     def _open_root_dir(self) -> None:
-        p = Path(self.edit_root_dir.text().strip())
-        if not p or not p.exists():
+        raw_dir = self.edit_root_dir.text().strip()
+        if not raw_dir:
+            QMessageBox.information(self, "未设置仓库目录", "请先选择一个仓库目录路径。")
+            return
+        p = Path(raw_dir)
+        if not p.exists():
             QMessageBox.information(self, "目录不存在", "请先选择一个已存在的仓库目录（或执行入仓时将自动创建）。")
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))

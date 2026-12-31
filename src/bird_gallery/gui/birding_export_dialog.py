@@ -733,7 +733,11 @@ class BirdingRecordExportDialog(QDialog):
 
     def selected_records(self) -> list[tuple[str, int]]:
         """Return currently checked `(source_species_cn, quantity)` pairs in display order."""
-        out: list[tuple[str, int]] = []
+        return [(sp, qty) for sp, qty, _sci in self.selected_records_with_scientific()]
+
+    def selected_records_with_scientific(self) -> list[tuple[str, int, str]]:
+        """Return currently checked `(source_species_cn, quantity, scientific_name)` triples in display order."""
+        out: list[tuple[str, int, str]] = []
         for row in range(self.tbl_species.rowCount()):
             chk = self.tbl_species.item(row, 0)
             name_it = self.tbl_species.item(row, 1)
@@ -741,13 +745,14 @@ class BirdingRecordExportDialog(QDialog):
             if chk is None or name_it is None or chk.checkState() != Qt.CheckState.Checked:
                 continue
             sp = str(name_it.data(Qt.ItemDataRole.UserRole) or name_it.text()).strip()
+            sci = str(name_it.data(Qt.ItemDataRole.UserRole + 1) or "").strip()
             if not sp:
                 continue
             try:
                 qty = max(1, int((qty_it.text() if qty_it is not None else "1").strip()))
             except ValueError:
                 qty = 1
-            out.append((sp, qty))
+            out.append((sp, qty, sci))
         return out
 
     def suggested_filename(self) -> str:
@@ -793,7 +798,7 @@ class BirdingRecordExportDialog(QDialog):
     # ---------------- Export Action ----------------
 
     def _on_export_clicked(self) -> None:
-        records = self.selected_records()
+        records = self.selected_records_with_scientific()
         if not records:
             QMessageBox.information(self, "未选择鸟种", "请至少勾选一种鸟类后再导出。")
             return
@@ -867,9 +872,15 @@ class BirdingRecordExportDialog(QDialog):
     def _reveal_file(path: Path) -> None:
         if not path.exists():
             return
-        if os.name == "nt":
-            subprocess.Popen(["explorer", f"/select,{path}"])
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", str(path)])
-        else:
-            subprocess.Popen(["xdg-open", str(path.parent)])
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", str(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent)])
+        except OSError:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))

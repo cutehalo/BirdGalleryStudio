@@ -336,7 +336,7 @@ def apply_photo_metadata_payload(
                 int(r["id"]) for r in conn.execute("SELECT id FROM tag_definitions").fetchall()
             }
             live_tids = [tid for tid in dict.fromkeys(payload.tag_ids) if tid in valid_tids]
-            if payload.replace_tags or not live_tids:
+            if payload.replace_tags:
                 for start in range(0, len(clean_ids), 800):
                     chunk = clean_ids[start : start + 800]
                     ph = ",".join("?" for _ in chunk)
@@ -356,7 +356,7 @@ def apply_photo_metadata_payload(
                 int(r["id"]) for r in conn.execute("SELECT id FROM albums").fetchall()
             }
             live_aids = [aid for aid in dict.fromkeys(payload.album_ids) if aid in valid_aids]
-            if payload.replace_albums or not live_aids:
+            if payload.replace_albums:
                 for start in range(0, len(clean_ids), 800):
                     chunk = clean_ids[start : start + 800]
                     ph = ",".join("?" for _ in chunk)
