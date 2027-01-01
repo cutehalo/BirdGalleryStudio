@@ -325,3 +325,43 @@ def test_mainwindow_inplace_refresh_syncs_unfiltered_records_and_burst_frames(tm
     finally:
         win.close()
         app.processEvents()
+
+
+def test_disk_preview_header_title_survives_guide_grid_roundtrip(tmp_path: Path) -> None:
+    """Field Guide -> Species -> Disk Folder -> Field Guide -> Grid must keep disk path in header, not stale species."""
+    from bird_gallery.gui.main_window import MainWindow
+
+    app = _ensure_qapp()
+    db_path = tmp_path / "disk_title.db"
+    disk_dir = tmp_path / "my_shoot_disk"
+    disk_dir.mkdir()
+    img_path = disk_dir / "DSC0001.JPG"
+    Image.new("RGB", (64, 48), (40, 80, 120)).save(img_path, "JPEG")
+
+    win = MainWindow(db_path=db_path, thumbnail_dir=tmp_path / "thumbs")
+    try:
+        win.resize(1280, 760)
+        win.show()
+        app.processEvents()
+
+        # 1. Jump from Field Guide into a species view
+        win._switch_center_mode(2, animate_hero=False)
+        win._jump_to_species_photos("普通翠鸟")
+        assert "普通翠鸟" in win.lbl_view_header.text()
+
+        # 2. Enter a disk directory preview
+        win._on_disk_folder_preview(str(disk_dir))
+        # Simulate scan completion synchronously
+        win._on_disk_folder_scanned(win._view_request_id, str(disk_dir), [], 0)
+        assert str(disk_dir) in win.lbl_view_header.text()
+        assert "普通翠鸟" not in win._current_view_title
+
+        # 3. Switch to Field Guide and back to Grid
+        win._switch_center_mode(2, animate_hero=False)
+        assert "鸟种图鉴" in win.lbl_view_header.text()
+        win._switch_center_mode(0, animate_hero=False)
+        assert str(disk_dir) in win.lbl_view_header.text()
+        assert "普通翠鸟" not in win.lbl_view_header.text()
+    finally:
+        win.close()
+        app.processEvents()

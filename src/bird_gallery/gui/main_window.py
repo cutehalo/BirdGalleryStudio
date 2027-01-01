@@ -2198,7 +2198,8 @@ class MainWindow(QMainWindow):
                 exact_species_cn=new_sp,
                 exact_species_aliases=self.taxonomy.aliases_for_cn(new_sp),
             )
-            self._current_view_title = f"鸟种：{new_sp}"
+            if not self._disk_preview_mode:
+                self._current_view_title = f"鸟种：{new_sp}"
         std_lbl = "郑四版" if norm == TAXONOMY_STANDARD_ZHENG4 else "AviList"
         if self.center_stack.currentIndex() == 2:
             self.lbl_view_header.setText(f"📖 鸟种图鉴（{std_lbl} · 点亮模式）")
@@ -4246,6 +4247,9 @@ class MainWindow(QMainWindow):
 
     def _jump_to_date_photos(self, obs_date: str) -> None:
         self._disk_preview_mode = False
+        self._field_guide_return_state = None
+        self._field_guide_return_species = ""
+        self.btn_back_to_guide.setVisible(False)
         self._base_query = FilterQuery(date_prefix=obs_date)
         self._current_view_title = f"观鸟记录日：{obs_date}"
         self._switch_center_mode(0)
@@ -4257,6 +4261,8 @@ class MainWindow(QMainWindow):
         self._disk_preview_mode = True
         self._disk_preview_folder = folder_path
         self._field_guide_return_state = None
+        self._field_guide_return_species = ""
+        self._current_view_title = f"🖴 浏览磁盘：{folder_path}（双击可放大看图，点击左侧导入可归档分类）"
         self.btn_back_to_guide.setVisible(False)
         if self.center_stack.currentIndex() == 2:
             self._switch_center_mode(0)
@@ -4425,7 +4431,8 @@ class MainWindow(QMainWindow):
                     self.grid_list.clear()
                     self.filmstrip.clear()
                     self.inspector.set_selected_photos([])
-                    self.lbl_view_header.setText("🖴 浏览磁盘")
+                    self._current_view_title = "🖴 浏览磁盘"
+                    self.lbl_view_header.setText(self._current_view_title)
                     self.lbl_view_count.setText("共 0 张")
         else:
             saved_y = self.grid_list.verticalScrollBar().value()
@@ -4571,13 +4578,17 @@ class MainWindow(QMainWindow):
         records: list[PhotoRecord] = records_obj  # type: ignore[assignment]
         self._raw_disk_records = list(records)
         self._raw_disk_total_count = int(total_count)
-        self.lbl_view_header.setText(f"🖴 浏览磁盘：{folder_path}（双击可放大看图，点击左侧导入可归档分类）")
+        self._current_view_title = f"🖴 浏览磁盘：{folder_path}（双击可放大看图，点击左侧导入可归档分类）"
+        if self.center_stack.currentIndex() != 2:
+            self.lbl_view_header.setText(self._current_view_title)
         self._rebuild_disk_preview_from_cache(explicit_selected_paths=None)
 
     def _on_disk_scan_failed(self, req_id: int, folder_path: str, err: str) -> None:
         if req_id != self._view_request_id:
             return
-        self.lbl_view_header.setText(f"🖴 无法访问目录：{folder_path}")
+        self._current_view_title = f"🖴 无法访问目录：{folder_path}"
+        if self.center_stack.currentIndex() != 2:
+            self.lbl_view_header.setText(self._current_view_title)
         self.lbl_view_count.setText(err)
 
     # ---------------- Grid Context Menu ----------------
