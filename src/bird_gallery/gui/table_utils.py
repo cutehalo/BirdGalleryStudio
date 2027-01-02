@@ -6,11 +6,23 @@ from functools import lru_cache
 import re
 from typing import Any, Callable, Sequence
 
-from PySide6.QtCore import QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QPainter, QPolygonF
-from PySide6.QtWidgets import QAbstractItemView, QFrame, QHeaderView, QTableWidget, QTableWidgetItem
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QFrame,
+    QGroupBox,
+    QHeaderView,
+    QMainWindow,
+    QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QWidget,
+)
 
-from bird_gallery.gui.theme import get_active_theme
+from bird_gallery.gui.theme import ThemeTokens, get_active_theme
 
 SORT_VALUE_ROLE = int(Qt.ItemDataRole.UserRole) + 77
 SORT_TYPE_ROLE = int(Qt.ItemDataRole.UserRole) + 78
@@ -346,6 +358,110 @@ class TableSortController:
             self.sort_by(self.active_column, self.active_order)
 
 
+class _RoundedTableFrameOverlay(QWidget):
+    """Mouse-transparent anti-aliased rounded corner mask & seamless border overlay for QTableView/QTableWidget.
+
+    In Qt6, child QHeaderView, viewport rows (including bottom selected/alternating rows), and scrollbars paint
+    90-degree square corners that protrude over a rounded QTableWidget border. This zero-idle-CPU overlay paints
+    the 4 anti-aliased outer corner spandrels in the exact enclosing container background color and seals the
+    outer rounded frame cleanly on top of all child widgets.
+    """
+
+    def __init__(self, table: QTableView) -> None:
+        super().__init__(table)
+        self._table = table
+        self.setObjectName("RoundedTableFrameOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setGeometry(table.rect())
+        self.raise_()
+        table.installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self._table:
+            et = event.type()
+            if et in (QEvent.Type.Resize, QEvent.Type.Show):
+                self.setGeometry(self._table.rect())
+                self.raise_()
+                self.update()
+            elif et in (
+                QEvent.Type.StyleChange,
+                QEvent.Type.PaletteChange,
+                QEvent.Type.ChildAdded,
+                QEvent.Type.LayoutRequest,
+            ):
+                self.raise_()
+                self.update()
+        return False
+
+    def _resolve_outer_bg(self, tok: ThemeTokens) -> QColor:
+        """Resolve the exact background color immediately behind this table so corner cutouts are invisible."""
+        w = self._table.parentWidget()
+        while w is not None:
+            obj = w.objectName()
+            if obj in ("InspectorCard", "SelectionHeroCard", "FieldGuideHero", "CommandPaletteCard") or isinstance(
+                w, QGroupBox
+            ):
+                return QColor(tok.card_bg)
+            if obj in ("NavSidebarPanel", "InspectorSidebarPanel"):
+                return QColor(tok.chrome_bg)
+            if obj in ("CentralStage", "FieldGuideView", "RegionalMapView"):
+                return QColor(tok.stage_bg)
+            if obj in ("TopHeaderBar", "LoupeTopBar", "CenterSubHeader") or isinstance(
+                w, (QTabWidget, QDialog, QMainWindow)
+            ):
+                return QColor(tok.chrome_bg)
+            w = w.parentWidget()
+        return QColor(tok.chrome_bg)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = float(self.width())
+        h = float(self.height())
+        if w < 4.0 or h < 4.0:
+            return
+        tok = get_active_theme()
+        radius = min(float(tok.radius_card), w * 0.5, h * 0.5)
+        if radius <= 0.5:
+            return
+
+        outer_bg = self._resolve_outer_bg(tok)
+        has_border = int(tok.card_border_px) > 0
+        inset = 0.5 if has_border else 0.0
+        inner_r = max(0.0, radius - inset)
+
+        full_path = QPainterPath()
+        full_path.addRect(QRectF(-0.5, -0.5, w + 1.0, h + 1.0))
+
+        inner_path = QPainterPath()
+        inner_path.addRoundedRect(QRectF(inset, inset, w - inset * 2.0, h - inset * 2.0), inner_r, inner_r)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # 1. Clip protruding square corners of QHeaderView, viewport rows & scrollbars with anti-aliased spandrels
+        p.fillPath(full_path.subtracted(inner_path), outer_bg)
+        # 2. Seal the rounded outer border cleanly over the clipped corners
+        if has_border:
+            pen = QPen(QColor(tok.border_card), max(1.0, float(tok.card_border_px)))
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(inner_path)
+        p.end()
+
+
+def install_rounded_table_frame(table: QTableView) -> _RoundedTableFrameOverlay:
+    """Attach the anti-aliased rounded corner mask & border overlay onto a QTableView/QTableWidget."""
+    existing = getattr(table, "_rounded_frame_overlay", None)
+    if isinstance(existing, _RoundedTableFrameOverlay):
+        existing.setGeometry(table.rect())
+        existing.raise_()
+        existing.update()
+        return existing
+    ov = _RoundedTableFrameOverlay(table)
+    table._rounded_frame_overlay = ov  # type: ignore[attr-defined]
+    return ov
+
+
 def configure_modern_table(
     table: QTableWidget,
     *,
@@ -393,4 +509,5 @@ def configure_modern_table(
         on_after_sort=on_after_sort,
     )
     table._sort_controller = ctrl  # type: ignore[attr-defined]
+    install_rounded_table_frame(table)
     return ctrl

@@ -16,6 +16,7 @@ from typing import Callable
 from pypinyin import Style, lazy_pinyin
 from PySide6.QtCore import (
     QAbstractListModel,
+    QElapsedTimer,
     QEvent,
     QModelIndex,
     QPoint,
@@ -50,6 +51,12 @@ from PySide6.QtWidgets import (
 )
 
 from bird_gallery.gui.icons import get_svg_icon
+from bird_gallery.gui.motion import (
+    SpringValue,
+    _consume_dt,
+    _make_precise_timer,
+    sync_timer_to_screen,
+)
 from bird_gallery.gui.stickers import StickerIconProvider
 from bird_gallery.gui.theme import get_active_theme
 
@@ -222,7 +229,8 @@ class _CommandPaletteDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         outer = QRectF(option.rect).adjusted(6, 2, -6, -2)
-        if is_sel:
+        fluid_bg = isinstance(option.widget, _FluidPaletteListView)
+        if is_sel and not fluid_bg:
             bg = QColor(tok.primary_container)
             bg.setAlpha(185 if tok.mode == "dark" else 225)
             painter.setBrush(bg)
@@ -236,7 +244,7 @@ class _CommandPaletteDelegate(QStyledItemDelegate):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(tok.primary))
             painter.drawRoundedRect(bar, 1.5, 1.5)
-        elif is_hov:
+        elif is_hov and not is_sel:
             hov_c = QColor(tok.popup_hover_bg)
             hov_c.setAlpha(185)
             painter.setBrush(hov_c)
@@ -372,6 +380,129 @@ class _CommandPaletteDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _FluidPaletteListView(QListView):
+    """Raycast/Linear-style QListView painting a mercury-gliding selection pill behind row content."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pill_y = SpringValue(0.0, stiffness=450.0, damping=33.0)
+        self._pill_h = SpringValue(float(_CommandPaletteDelegate.ROW_H), stiffness=450.0, damping=33.0)
+        self._pill_initialized = False
+        self._snap_next_pill = False
+        self._last_pill_dirty: QRect | None = None
+        self._clock = QElapsedTimer()
+        self._timer = _make_precise_timer(self, self._tick)
+        self.verticalScrollBar().valueChanged.connect(self._snap_to_current)
+
+    def stop_motion(self) -> None:
+        self._timer.stop()
+
+    def snap_next_selection(self) -> None:
+        self._snap_next_pill = True
+
+    def _snap_to_current(self, *_args) -> None:
+        cur = self.currentIndex()
+        if not cur.isValid():
+            self._pill_initialized = False
+            self._timer.stop()
+            return
+        r = self.visualRect(cur)
+        if not r.isEmpty():
+            self._pill_y.snap(float(r.top()))
+            self._pill_h.snap(float(r.height()))
+            self._pill_initialized = True
+        self._timer.stop()
+        self.viewport().update()
+
+    def sync_pill_to_index(self, index: QModelIndex, *, animate: bool = True) -> None:
+        if not index.isValid():
+            self._pill_initialized = False
+            self._timer.stop()
+            self.viewport().update()
+            return
+        r = self.visualRect(index)
+        if r.isEmpty():
+            return
+        ty = float(r.top())
+        th = float(r.height())
+        if not animate or not self._pill_initialized or abs(ty - self._pill_y.value) > 420.0:
+            self._pill_y.snap(ty)
+            self._pill_h.snap(th)
+            self._pill_initialized = True
+            self._timer.stop()
+            self.viewport().update()
+            return
+        self._pill_y.set_target(ty)
+        self._pill_h.set_target(th)
+        if not self._timer.isActive():
+            sync_timer_to_screen(self._timer, self)
+            self._clock.start()
+            self._timer.start()
+
+    def currentChanged(self, current: QModelIndex, previous: QModelIndex) -> None:  # noqa: N802
+        super().currentChanged(current, previous)
+        snap = self._snap_next_pill or not self.isVisible()
+        self._snap_next_pill = False
+        self.sync_pill_to_index(current, animate=(not snap))
+
+    def _tick(self) -> None:
+        dt = _consume_dt(self._clock)
+        prev_dirty = self._last_pill_dirty
+        active = self._pill_y.step(dt)
+        active |= self._pill_h.step(dt)
+        vp = self.viewport()
+        stretch = min(7.0, abs(self._pill_y.velocity) * 0.008)
+        cur_dirty = QRect(
+            0,
+            int(self._pill_y.value - stretch - 6.0),
+            max(1, vp.width()),
+            int(self._pill_h.value + stretch * 2.0 + 12.0),
+        )
+        self._last_pill_dirty = cur_dirty
+        dirty = cur_dirty if prev_dirty is None else prev_dirty.united(cur_dirty)
+        clipped = dirty.intersected(vp.rect())
+        if not clipped.isEmpty():
+            vp.update(clipped)
+        if not active:
+            self._timer.stop()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        cur = self.currentIndex()
+        if cur.isValid():
+            vr = self.visualRect(cur)
+            vp = self.viewport()
+            if not vr.isEmpty() and vr.intersects(vp.rect()):
+                if not self._pill_initialized:
+                    self._pill_y.snap(float(vr.top()))
+                    self._pill_h.snap(float(vr.height()))
+                    self._pill_initialized = True
+                tok = get_active_theme()
+                stretch = min(7.0, abs(self._pill_y.velocity) * 0.008)
+                outer = QRectF(
+                    6.0,
+                    self._pill_y.value + 2.0 - stretch * 0.25,
+                    max(24.0, float(vp.width()) - 12.0),
+                    max(24.0, self._pill_h.value - 4.0 + stretch * 0.5),
+                )
+                painter = QPainter(vp)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                bg = QColor(tok.primary_container)
+                bg.setAlpha(185 if tok.mode == "dark" else 225)
+                painter.setBrush(bg)
+                border_c = QColor(tok.primary_border)
+                border_c.setAlpha(155 if tok.mode == "dark" else 130)
+                painter.setPen(QPen(border_c, 1.0))
+                painter.drawRoundedRect(outer, 9.0, 9.0)
+
+                bar_h = max(14.0, outer.height() - 20.0 + stretch * 0.7)
+                bar = QRectF(outer.left() + 2.0, outer.center().y() - bar_h * 0.5, 3.0, bar_h)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(tok.primary))
+                painter.drawRoundedRect(bar, 1.5, 1.5)
+                painter.end()
+        super().paintEvent(event)
+
+
 class CommandPaletteDialog(QDialog):
     """Frameless floating Spotlight / Raycast Command Palette triggered via Ctrl+K."""
 
@@ -408,6 +539,11 @@ class CommandPaletteDialog(QDialog):
         self._backdrop_scrim: QWidget | None = None
         self._bg_cache_key: tuple | None = None
         self._bg_cache_pm: QPixmap | None = None
+        self._target_pos = QPoint(0, 0)
+        self._entrance_y = SpringValue(0.0, stiffness=380.0, damping=30.0)
+        self._entrance_alpha = SpringValue(1.0, stiffness=340.0, damping=28.0)
+        self._entrance_clock = QElapsedTimer()
+        self._entrance_timer = _make_precise_timer(self, self._tick_entrance)
 
         self._build_ui()
         self._apply_palette_style()
@@ -488,11 +624,11 @@ class CommandPaletteDialog(QDialog):
         sb_lay.setContentsMargins(16, 8, 14, 8)
         sb_lay.setSpacing(10)
 
-        self.lbl_search_icon = QLabel()
+        self.lbl_search_icon = QLabel(search_bar)
         self.lbl_search_icon.setFixedSize(18, 18)
         sb_lay.addWidget(self.lbl_search_icon)
 
-        self.input_edit = QLineEdit()
+        self.input_edit = QLineEdit(search_bar)
         self.input_edit.setObjectName("CommandPaletteInput")
         self.input_edit.setPlaceholderText("搜索命令、鸟种（支持生僻字拼音）、观鸟点、相册或主题...")
         self.input_edit.setFrame(False)
@@ -500,12 +636,12 @@ class CommandPaletteDialog(QDialog):
         self.input_edit.installEventFilter(self)
         sb_lay.addWidget(self.input_edit, 1)
 
-        self.lbl_sel_pill = QLabel(f"已选 {self._selected_count} 张")
+        self.lbl_sel_pill = QLabel(f"已选 {self._selected_count} 张", search_bar)
         self.lbl_sel_pill.setObjectName("CommandPaletteSelPill")
-        self.lbl_sel_pill.setVisible(self._selected_count > 0)
         sb_lay.addWidget(self.lbl_sel_pill)
+        self.lbl_sel_pill.setVisible(self._selected_count > 0)
 
-        self.lbl_esc_hint = QLabel("ESC")
+        self.lbl_esc_hint = QLabel("ESC", search_bar)
         self.lbl_esc_hint.setObjectName("CommandPaletteKeycap")
         sb_lay.addWidget(self.lbl_esc_hint)
 
@@ -548,7 +684,7 @@ class CommandPaletteDialog(QDialog):
         self._delegate = _CommandPaletteDelegate(self)
         if self._sticker_provider is not None:
             self._delegate._stickers = self._sticker_provider
-        self.list_view = QListView(self.card)
+        self.list_view = _FluidPaletteListView(self.card)
         self.list_view.setObjectName("CommandPaletteList")
         self.list_view.setModel(self._model)
         self.list_view.setItemDelegate(self._delegate)
@@ -717,14 +853,44 @@ class CommandPaletteDialog(QDialog):
             scrim.hide()
             scrim.deleteLater()
 
+    def _start_entrance_motion(self) -> None:
+        self._entrance_timer.stop()
+        self._entrance_y.snap(-12.0)
+        self._entrance_y.set_target(0.0)
+        self._entrance_alpha.snap(0.06)
+        self._entrance_alpha.set_target(1.0)
+        self.move(self._target_pos.x(), self._target_pos.y() - 12)
+        self.setWindowOpacity(0.06)
+        sync_timer_to_screen(self._entrance_timer, self)
+        self._entrance_clock.start()
+        self._entrance_timer.start()
+
+    def _tick_entrance(self) -> None:
+        dt = _consume_dt(self._entrance_clock)
+        active = self._entrance_y.step(dt)
+        active |= self._entrance_alpha.step(dt)
+        self.move(self._target_pos.x(), self._target_pos.y() + int(round(self._entrance_y.value)))
+        self.setWindowOpacity(max(0.0, min(1.0, self._entrance_alpha.value)))
+        if not active:
+            self._entrance_timer.stop()
+            self.move(self._target_pos)
+            self.setWindowOpacity(1.0)
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._show_backdrop_scrim()
         self._position_on_parent()
+        self.list_view.snap_next_selection()
+        if self.list_view.currentIndex().isValid():
+            self.list_view.sync_pill_to_index(self.list_view.currentIndex(), animate=False)
+        self._start_entrance_motion()
         self.input_edit.setFocus(Qt.FocusReason.PopupFocusReason)
         self.input_edit.selectAll()
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._entrance_timer.stop()
+        self.list_view.stop_motion()
+        self.setWindowOpacity(1.0)
         self._hide_backdrop_scrim()
         super().hideEvent(event)
 
@@ -832,6 +998,7 @@ class CommandPaletteDialog(QDialog):
         self.lbl_count.setText(f"{len(scored)} 项" if scored else "")
 
         if has_rows:
+            self.list_view.snap_next_selection()
             self.list_view.setCurrentIndex(self._model.index(0, 0))
 
     def _move_selection(self, delta: int) -> None:

@@ -25,6 +25,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractScrollArea,
     QApplication,
     QComboBox,
     QCompleter,
@@ -819,6 +820,19 @@ QTableWidget::item, QTableView::item {{
 
 QHeaderView::section {{
     padding: {pad["hdr"]};
+}}
+
+QHeaderView::section:first {{
+    border-top-left-radius: {max(0, tok.radius_card - 1)}px;
+}}
+
+QHeaderView::section:last {{
+    border-top-right-radius: {max(0, tok.radius_card - 1)}px;
+}}
+
+QHeaderView::section:only-one {{
+    border-top-left-radius: {max(0, tok.radius_card - 1)}px;
+    border-top-right-radius: {max(0, tok.radius_card - 1)}px;
 }}
 
 QCheckBox::indicator, QListView::indicator {{
@@ -1867,9 +1881,18 @@ QHeaderView::section:pressed {{
     background-color: {tok.control_pressed_bg};
 }}
 
+QHeaderView::section:first {{
+    border-top-left-radius: {max(0, tok.radius_card - 1)}px;
+}}
+
 QHeaderView::section:last,
 QHeaderView::section:only-one {{
     border-right: none;
+    border-top-right-radius: {max(0, tok.radius_card - 1)}px;
+}}
+
+QHeaderView::section:only-one {{
+    border-top-left-radius: {max(0, tok.radius_card - 1)}px;
 }}
 
 QTableCornerButton::section {{
@@ -2750,6 +2773,63 @@ class _ClickableCursorFilter(QObject):
         return False
 
 
+class _GlobalComboWheelGuard(QObject):
+    """Block accidental mouse-wheel value changes on ALL closed QComboBox widgets across the entire app,
+    while forwarding the wheel event seamlessly to the nearest scrollable ancestor so page scrolling never stalls."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._forwarding = False
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if self._forwarding or event.type() != QEvent.Type.Wheel:
+            return False
+        combo: QComboBox | None = None
+        if isinstance(watched, QComboBox):
+            combo = watched
+        elif isinstance(watched, QLineEdit) and isinstance(watched.parent(), QComboBox):
+            combo = watched.parent()  # type: ignore[assignment]
+        if combo is None:
+            return False
+        # Keep normal wheel scrolling inside an actually open dropdown popup
+        try:
+            popup = combo.view()
+            if popup is not None and popup.isVisible():
+                return False
+        except RuntimeError:
+            return False
+
+        ancestor = combo.parentWidget()
+        target_vp: QWidget | None = None
+        while ancestor is not None:
+            if isinstance(ancestor, QAbstractScrollArea):
+                sb = ancestor.verticalScrollBar()
+                if sb is not None and sb.maximum() > sb.minimum():
+                    target_vp = ancestor.viewport()
+                    break
+            ancestor = ancestor.parentWidget()
+
+        if target_vp is not None:
+            self._forwarding = True
+            try:
+                QApplication.sendEvent(target_vp, event)
+            finally:
+                self._forwarding = False
+        else:
+            event.ignore()
+        return True
+
+
+def install_global_combo_wheel_guard(app: QApplication | None = None) -> None:
+    """Ensure the app-wide QComboBox wheel guard is installed once on *app*."""
+    qapp = app or QApplication.instance()
+    if isinstance(qapp, QApplication) and not getattr(qapp, "_combo_wheel_guard_installed", False):
+        guard = _GlobalComboWheelGuard(qapp)
+        qapp.installEventFilter(guard)
+        setattr(qapp, "_combo_wheel_guard_ref", guard)
+        setattr(qapp, "_combo_wheel_guard_installed", True)
+
+
 def apply_theme_to_app(
     app: QApplication | None = None,
     *,
@@ -2772,6 +2852,7 @@ def apply_theme_to_app(
             qapp.installEventFilter(filt)
             setattr(qapp, "_cursor_filter_ref", filt)
             setattr(qapp, "_cursor_filter_installed", True)
+        install_global_combo_wheel_guard(qapp)
         # Sync Qt 6.5+ color scheme hint so native popups & tooltips never clash with app light/dark mode
         try:
             hints = qapp.styleHints()

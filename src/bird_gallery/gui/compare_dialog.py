@@ -424,7 +424,7 @@ class ComparePhotosDialog(QDialog):
         root.addWidget(splitter, 1)
 
         # ---- Bottom Burst Filmstrip (shown when >2 stacks) ----
-        self.burst_strip = QListWidget()
+        self.burst_strip = QListWidget(self)
         self.burst_strip.setObjectName("FilmstripGrid")
         self.burst_strip.setViewMode(QListWidget.ViewMode.IconMode)
         self.burst_strip.setFlow(QListWidget.Flow.LeftToRight)
@@ -435,8 +435,8 @@ class ComparePhotosDialog(QDialog):
         self.burst_strip.setGridSize(QSize(108, 92))
         self.burst_strip.setFixedHeight(104)
         self.burst_strip.itemClicked.connect(self._on_burst_item_clicked)
-        self.burst_strip.setVisible(len(self.stacks) > 2)
         root.addWidget(self.burst_strip)
+        self.burst_strip.setVisible(len(self.stacks) > 2)
 
         # Wire top buttons
         self.btn_fit_all.clicked.connect(self.fit_both)
@@ -463,15 +463,15 @@ class ComparePhotosDialog(QDialog):
         lbl_meta.setObjectName("SecondaryBodyLabel")
         hdr.addWidget(lbl_meta, 1)
 
-        btn_del = QPushButton("🗑 删除")
+        btn_del = QPushButton("🗑 删除", frame)
         btn_del.setObjectName("SubtleActionBtn")
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_del.setToolTip("将此照片（含配对 RAW）移入系统回收站")
         can_delete = self._on_delete_stack is not None
         btn_del.setEnabled(can_delete)
-        btn_del.setVisible(can_delete)
         btn_del.clicked.connect(lambda _c=False, s=side: self._delete_side(s))
         hdr.addWidget(btn_del)
+        btn_del.setVisible(can_delete)
 
         if side == "right":
             btn_promote = QPushButton("设为基准 A")

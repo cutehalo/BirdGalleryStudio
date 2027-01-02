@@ -12,9 +12,10 @@ import sys
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QSize, QStringListModel, QThread, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QRectF, QSize, QStringListModel, QThread, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QCompleter,
@@ -43,7 +44,11 @@ from bird_gallery.birdtrace_ai import (
     is_birdtrace_installed,
 )
 from bird_gallery.catalog import CatalogService
-from bird_gallery.gui.motion import install_tactile_button_motion
+from bird_gallery.gui.motion import (
+    SpringAccordionController,
+    install_tactile_button_motion,
+    sync_timer_to_screen,
+)
 from bird_gallery.china_regions import (
     infer_province_city,
     list_cities,
@@ -74,6 +79,227 @@ def _mix_qcolor(c1: QColor, c2: QColor, t: float) -> QColor:
         int(round(c1.green() + (c2.green() - c1.green()) * k)),
         int(round(c1.blue() + (c2.blue() - c1.blue()) * k)),
     )
+
+
+class _FloatingOverlayScrollBar(QWidget):
+    """Zero-layout-width macOS-style floating vertical scrollbar that fades in only while scrolling."""
+
+    STRIP_WIDTH = 12
+    MARGIN_Y = 4
+    MIN_THUMB_H = 34.0
+
+    def __init__(self, area: QScrollArea) -> None:
+        super().__init__(area)
+        self._area = area
+        self.setObjectName("InspectorOverlayScrollBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setVisible(False)
+
+        self._alpha = 0.0
+        self._target_alpha = 0.0
+        self._hovered = False
+        self._dragging = False
+        self._drag_offset_y = 0.0
+
+        self._clock = QElapsedTimer()
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._fade_timer.setInterval(12)
+        self._fade_timer.timeout.connect(self._tick_fade)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(1100)
+        self._hide_timer.timeout.connect(self._start_fade_out)
+
+        sb = area.verticalScrollBar()
+        sb.valueChanged.connect(self._on_scroll_activity)
+        sb.rangeChanged.connect(self._on_range_changed)
+        area.installEventFilter(self)
+        self._sync_geometry()
+
+    def _sync_geometry(self) -> None:
+        aw = self._area.width()
+        ah = self._area.height()
+        x = max(0, aw - self.STRIP_WIDTH)
+        h = max(0, ah - self.MARGIN_Y * 2)
+        self.setGeometry(x, self.MARGIN_Y, self.STRIP_WIDTH, h)
+        if self.isVisible():
+            self.raise_()
+
+    def _has_overflow(self) -> bool:
+        sb = self._area.verticalScrollBar()
+        return sb is not None and sb.maximum() > sb.minimum()
+
+    def _thumb_geometry(self) -> tuple[float, float]:
+        sb = self._area.verticalScrollBar()
+        track_h = max(1.0, float(self.height()) - 4.0)
+        rng = max(1, sb.maximum() - sb.minimum())
+        page = max(1, sb.pageStep())
+        thumb_h = max(self.MIN_THUMB_H, min(track_h, track_h * (page / float(rng + page))))
+        travel = max(0.0, track_h - thumb_h)
+        ratio = max(0.0, min(1.0, (sb.value() - sb.minimum()) / float(rng)))
+        thumb_y = 2.0 + travel * ratio
+        return thumb_y, thumb_h
+
+    def reveal(self) -> None:
+        if not self._has_overflow():
+            self._hide_immediate()
+            return
+        self._sync_geometry()
+        if not self.isVisible():
+            self.setVisible(True)
+        self.raise_()
+        self._target_alpha = 1.0
+        if not self._hovered and not self._dragging:
+            self._hide_timer.start()
+        else:
+            self._hide_timer.stop()
+        if not self._fade_timer.isActive() and self._alpha < 0.995:
+            sync_timer_to_screen(self._fade_timer, self)
+            self._clock.start()
+            self._fade_timer.start()
+        self.update()
+
+    def _hide_immediate(self) -> None:
+        self._fade_timer.stop()
+        self._hide_timer.stop()
+        self._alpha = 0.0
+        self._target_alpha = 0.0
+        self._dragging = False
+        self._hovered = False
+        if self.isVisible():
+            self.setVisible(False)
+
+    def _start_fade_out(self) -> None:
+        if self._hovered or self._dragging:
+            return
+        self._target_alpha = 0.0
+        if not self._fade_timer.isActive():
+            sync_timer_to_screen(self._fade_timer, self)
+            self._clock.start()
+            self._fade_timer.start()
+
+    def _tick_fade(self) -> None:
+        dt = max(0.001, min(0.034, self._clock.nsecsElapsed() * 1e-9)) if self._clock.isValid() else 0.012
+        self._clock.restart()
+        if self._target_alpha > self._alpha:
+            self._alpha = min(1.0, self._alpha + dt * 8.5)
+            if self._alpha >= 0.995:
+                self._alpha = 1.0
+                self._fade_timer.stop()
+        else:
+            self._alpha = max(0.0, self._alpha - dt * 4.2)
+            if self._alpha <= 0.01:
+                self._alpha = 0.0
+                self._fade_timer.stop()
+                self.setVisible(False)
+                return
+        self.update()
+
+    def _on_scroll_activity(self, _value: int) -> None:
+        self.reveal()
+
+    def _on_range_changed(self, min_v: int, max_v: int) -> None:
+        if max_v <= min_v:
+            self._hide_immediate()
+        elif self.isVisible():
+            self._sync_geometry()
+            self.update()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self._area and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self._sync_geometry()
+            if not self._has_overflow():
+                self._hide_immediate()
+        return False
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        vp = self._area.viewport()
+        if vp is not None:
+            QApplication.sendEvent(vp, event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self._hide_timer.stop()
+        self.reveal()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        if not self._dragging:
+            self._hide_timer.start(800)
+        self.update()
+        super().leaveEvent(event)
+
+    def _scroll_to_y(self, y: float) -> None:
+        sb = self._area.verticalScrollBar()
+        rng = sb.maximum() - sb.minimum()
+        if rng <= 0:
+            return
+        _ty, thumb_h = self._thumb_geometry()
+        track_h = max(1.0, float(self.height()) - 4.0)
+        travel = max(1.0, track_h - thumb_h)
+        ratio = max(0.0, min(1.0, (y - 2.0) / travel))
+        sb.setValue(int(round(sb.minimum() + ratio * rng)))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._has_overflow():
+            y = float(event.position().y())
+            thumb_y, thumb_h = self._thumb_geometry()
+            self._dragging = True
+            self._hide_timer.stop()
+            if thumb_y <= y <= thumb_y + thumb_h:
+                self._drag_offset_y = y - thumb_y
+            else:
+                self._drag_offset_y = thumb_h * 0.5
+                self._scroll_to_y(y - self._drag_offset_y)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._dragging:
+            self._scroll_to_y(float(event.position().y()) - self._drag_offset_y)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            if not self._hovered:
+                self._hide_timer.start(800)
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._alpha <= 0.01 or not self._has_overflow():
+            return
+        tok = get_active_theme()
+        thumb_y, thumb_h = self._thumb_geometry()
+        bar_w = 7.0 if (self._hovered or self._dragging) else 4.5
+        bar_x = float(self.width()) - bar_w - 2.5
+        rect = QRectF(bar_x, thumb_y, bar_w, thumb_h)
+        radius = bar_w * 0.5
+
+        base_alpha = 148 if (self._hovered or self._dragging) else 96
+        if tok.is_dark:
+            col = QColor(232, 238, 245, int(round(base_alpha * self._alpha)))
+        else:
+            col = QColor(28, 38, 33, int(round(base_alpha * self._alpha)))
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawRoundedRect(rect, radius, radius)
+        p.end()
 
 
 def compute_ai_prediction_card_colors(
@@ -228,8 +454,11 @@ class InspectorPanel(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setMinimumWidth(300)
         self.setMaximumWidth(380)
+
+        self._overlay_scrollbar = _FloatingOverlayScrollBar(self)
 
         container = QFrame()
         container.setObjectName("InspectorScrollRoot")
@@ -240,6 +469,7 @@ class InspectorPanel(QScrollArea):
         root.setSpacing(10)
 
         self._collapsible_cards: list[tuple[QPushButton, QWidget, str]] = []
+        self._accordion_ctrls: dict[str, SpringAccordionController] = {}
 
         def _make_card(
             title: str,
@@ -291,14 +521,18 @@ class InspectorPanel(QScrollArea):
                     "1" if default_collapsed else "0",
                 )
                 is_collapsed = saved == "1"
-                body.setVisible(not is_collapsed)
+                acc_ctrl = SpringAccordionController(
+                    btn_t,
+                    body,
+                    expanded=(not is_collapsed),
+                    icon_size=13,
+                )
+                self._accordion_ctrls[collapse_key] = acc_ctrl
                 self._collapsible_cards.append((btn_t, body, collapse_key))
 
-                def _toggle(_c: bool = False, b=btn_t, bd=body, k=collapse_key) -> None:
-                    now_vis = not bd.isVisible()
-                    bd.setVisible(now_vis)
+                def _toggle(_c: bool = False, ctrl=acc_ctrl, k=collapse_key) -> None:
+                    now_vis = ctrl.toggle(animate=self.isVisible())
                     self.catalog.db.set_setting(f"inspector_collapse_{k}", "0" if now_vis else "1")
-                    self._sync_collapse_icon(b, now_vis)
 
                 btn_t.clicked.connect(_toggle)
 
@@ -770,13 +1004,21 @@ class InspectorPanel(QScrollArea):
         self._refresh_date_checklist_priority()
 
     def _sync_collapse_icon(self, btn: QPushButton, is_expanded: bool) -> None:
+        acc = getattr(btn, "_spring_accordion", None)
+        if acc is not None:
+            acc.refresh_icon(force=True)
+            return
         col = get_active_theme().text_muted
         btn.setIcon(get_svg_icon("chevron_down" if is_expanded else "chevron_right", color=col, size=13))
 
     def _refresh_inspector_icons(self) -> None:
         tok = get_active_theme()
         for btn, body, _k in self._collapsible_cards:
-            self._sync_collapse_icon(btn, body.isVisible())
+            acc = getattr(btn, "_spring_accordion", None)
+            if acc is not None:
+                acc.refresh_icon(force=True)
+            else:
+                self._sync_collapse_icon(btn, body.isVisible())
         self.btn_reveal.setIcon(get_svg_icon("folder", color=tok.text_secondary, size=14))
         self.btn_edit_trait_tags.setIcon(get_svg_icon("tag", color=tok.text_primary, size=13))
 

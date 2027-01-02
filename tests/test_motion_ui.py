@@ -7,12 +7,14 @@ from pathlib import Path
 from PIL import Image
 from PySide6.QtWidgets import QApplication
 
+from bird_gallery.gui.command_palette import CommandPaletteDialog, CommandPaletteEntry, _FluidPaletteListView
 from bird_gallery.gui.main_window import MainWindow
 from bird_gallery.gui.motion import (
     DynamicFloatingToast,
     GridFlipOverlay,
     RippleGridDelegate,
     SidebarRowBloomController,
+    SpringAccordionController,
     SpringSegmentedCapsuleFrame,
     SpringValue,
     get_target_frame_interval_ms,
@@ -202,6 +204,134 @@ def test_disk_preview_stays_zero_overhead_without_burst_exif_worker(tmp_path: Pa
     try:
         assert not hasattr(win, "_active_disk_burst_worker")
         assert not hasattr(win, "_maybe_scan_disk_burst_meta")
+        app.processEvents()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def _drain_motion(timer, tick_fn, *, max_steps: int = 1600) -> int:
+    """Advance a wall-clock-dt motion controller until its timer stops (handles 1ms min-dt clamp)."""
+    steps = 0
+    while timer.isActive() and steps < max_steps:
+        tick_fn()
+        steps += 1
+    return steps
+
+
+def test_kept_physical_interactions_and_floating_dock_scroll_pinning(tmp_path: Path) -> None:
+    """Verify Effects 3/4/5 stay integrated, Effects 1/2 are removed, disk nav has no accent bar collision,
+    and SelectionFloatingDock stays pinned to the bottom of the viewport while scrolling the grid."""
+    from PySide6.QtCore import QPoint
+
+    app = _ensure_qapp()
+    win = MainWindow(db_path=tmp_path / "kept_motion.db", thumbnail_dir=tmp_path / "thumbs")
+    try:
+        photos_dir = tmp_path / "photos"
+        photos_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(48):
+            p = photos_dir / f"DSC03{i:03d}.JPG"
+            Image.new("RGB", (96, 64), (40 + (i % 15) * 10, 100, 120)).save(p, format="JPEG")
+            rec = PhotoRecord(
+                file_path=str(p),
+                file_name=p.name,
+                folder_path=str(photos_dir),
+                file_ext=".jpg",
+                file_size=p.stat().st_size,
+                file_mtime=p.stat().st_mtime,
+                is_raw=False,
+                width=96,
+                height=64,
+                taken_date="2026-12-17",
+                thumbnail_path=str(p),
+            )
+            win.db.upsert_photo(rec)
+
+        win.resize(1120, 640)
+        win.show()
+        win.refresh_all()
+        app.processEvents()
+
+        # Removed Effects 1 & 2 are cleanly absent
+        assert not hasattr(win, "_grid_smooth_scroller")
+        assert not hasattr(win, "_grid_hover_ctrl")
+        assert not hasattr(win, "_filmstrip_motion_ctrl")
+        assert getattr(win.filmstrip, "_magnetic_filmstrip_ctrl", None) is None
+        assert win.slider_thumb.hasTracking() is False
+
+        # Regression: SelectionFloatingDock stays pinned to the bottom of grid_list while scrolling
+        assert win.selection_dock.parentWidget() is win.grid_list
+        win.grid_list.select_rows_batch([0, 1], clear_first=True)
+        app.processEvents()
+        # Let entrance glide settle completely
+        win.selection_dock._timer.stop()
+        win.selection_dock._anim_progress = 1.0
+        win.selection_dock.reposition()
+        app.processEvents()
+        pinned_pos = win.selection_dock.pos()
+        assert win.selection_dock.isVisible()
+        assert win.grid_list.verticalScrollBar().maximum() > 300
+        for scroll_val in (350, 750, 0):
+            win.grid_list.verticalScrollBar().setValue(scroll_val)
+            app.processEvents()
+            assert win.selection_dock.pos() == pinned_pos
+        win.grid_list.clearSelection()
+        app.processEvents()
+
+        # Effect 3: Hydraulic Damped Spring Accordion on InspectorPanel collapsible cards
+        assert "exif" in win.inspector._accordion_ctrls
+        acc = win.inspector._accordion_ctrls["exif"]
+        assert isinstance(acc, SpringAccordionController)
+        orig_exp = acc.is_expanded
+        acc.set_expanded(not orig_exp, animate=True)
+        _drain_motion(acc._timer, acc._tick)
+        assert not acc._timer.isActive()
+        assert acc.is_expanded is (not orig_exp)
+        assert acc._body.isVisible() is (not orig_exp)
+        assert acc._body.maximumHeight() == SpringAccordionController._UNBOUNDED_H
+        acc.set_expanded(orig_exp, animate=False)
+
+        # Effect 4: Fluid Ctrl+K Command Island (spring entrance + mercury-gliding selection pill)
+        entries = [
+            CommandPaletteEntry(entry_id="a1", title="打开图鉴", subtitle="切换视图", category="action"),
+            CommandPaletteEntry(entry_id="a2", title="红喉歌鸲", subtitle="鸟种跳转", category="species"),
+            CommandPaletteEntry(entry_id="a3", title="北戴河", subtitle="观鸟点", category="location"),
+        ]
+        pal = CommandPaletteDialog(win, static_entries=entries, selected_count=1)
+        assert isinstance(pal.list_view, _FluidPaletteListView)
+        assert pal.lbl_sel_pill.parentWidget() is not None
+        assert not pal.lbl_sel_pill.isWindow()
+        pal.show()
+        app.processEvents()
+        _drain_motion(pal._entrance_timer, pal._tick_entrance)
+        assert not pal._entrance_timer.isActive()
+        assert abs(pal.windowOpacity() - 1.0) < 0.01
+        pal._move_selection(1)
+        pal.list_view._tick()
+        pal.list_view.viewport().repaint()
+        _drain_motion(pal.list_view._timer, pal.list_view._tick)
+        assert not pal.list_view._timer.isActive()
+        pal.hide()
+        app.processEvents()
+
+        # Effect 5: Fluid Nav Rail (Catalog tree has gliding hover + accent bar; Disk tree disables accent bar to avoid icon clash)
+        cat_ctrl = getattr(win.navigator.tree, "_row_bloom_ctrl", None)
+        disk_ctrl = getattr(win.navigator.fs_tree, "_row_bloom_ctrl", None)
+        assert isinstance(cat_ctrl, SidebarRowBloomController)
+        assert isinstance(disk_ctrl, SidebarRowBloomController)
+        assert cat_ctrl.has_gliding_hover() is True
+        assert disk_ctrl.has_gliding_hover() is True
+        assert cat_ctrl._show_accent_bar is True
+        assert disk_ctrl._show_accent_bar is False
+        if win.navigator.tree.topLevelItemCount() >= 2:
+            i0 = win.navigator.tree.indexFromItem(win.navigator.tree.topLevelItem(0))
+            i1 = win.navigator.tree.indexFromItem(win.navigator.tree.topLevelItem(1))
+            r0 = win.navigator.tree.visualRect(i0)
+            cat_ctrl._update_hover_pos(QPoint(max(4, r0.center().x()), max(4, r0.center().y())))
+            cat_ctrl.trigger_index(i1, click_x_in_vp=36.0)
+            _drain_motion(cat_ctrl._timer, cat_ctrl._tick)
+            assert not cat_ctrl._timer.isActive()
+            win.navigator.tree.viewport().repaint()
         app.processEvents()
     finally:
         win.close()

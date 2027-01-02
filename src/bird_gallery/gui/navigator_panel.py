@@ -71,6 +71,8 @@ class _ModernNavTreeDelegate(QStyledItemDelegate):
 
         row_rect = QRectF(opt.rect).adjusted(2.0, 1.5, -4.0, -1.5)
         rad = min(float(tok.radius_item), row_rect.height() / 2.0)
+        bloom_ctrl = getattr(self.parent(), "_row_bloom_ctrl", None)
+        gliding_hover = bool(bloom_ctrl is not None and bloom_ctrl.has_gliding_hover())
         if is_selected and is_selectable:
             path = QPainterPath()
             path.addRoundedRect(row_rect, rad, rad)
@@ -81,13 +83,12 @@ class _ModernNavTreeDelegate(QStyledItemDelegate):
                     painter.drawPath(path)
             else:
                 painter.fillPath(path, QColor(tok.primary_container))
-        elif is_hovered and is_selectable:
+        elif is_hovered and is_selectable and not gliding_hover:
             hov_bg = QColor(255, 255, 255, 14) if tok.is_dark else QColor(15, 23, 42, 12)
             path = QPainterPath()
             path.addRoundedRect(row_rect, rad, rad)
             painter.fillPath(path, hov_bg)
 
-        bloom_ctrl = getattr(self.parent(), "_row_bloom_ctrl", None)
         if bloom_ctrl is not None and is_selectable:
             bloom_ctrl.paint_row_ink_bloom(painter, row_rect, rad, index, tok)
 
@@ -223,11 +224,23 @@ def _list_roots_fast() -> list[tuple[str, str, str]]:
 
 
 class _CleanNavTreeWidget(QTreeWidget):
-    """QTreeWidget with zero branch-gutter selection square and crisp 1.5px themed chevrons."""
+    """QTreeWidget with zero branch-gutter selection square, crisp chevrons, and fluid nav rail passes."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ModernNavTree")
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        ctrl = getattr(self, "_row_bloom_ctrl", None)
+        if ctrl is not None:
+            p_under = QPainter(self.viewport())
+            ctrl.paint_underlay(p_under, event.rect())
+            p_under.end()
+        super().paintEvent(event)
+        if ctrl is not None:
+            p_over = QPainter(self.viewport())
+            ctrl.paint_overlay(p_over, event.rect())
+            p_over.end()
 
     def drawBranches(self, painter: QPainter, rect: QRect, index) -> None:
         if not self.model().hasChildren(index):
@@ -276,6 +289,8 @@ class _DiskNavTreeDelegate(QStyledItemDelegate):
 
         row_rect = QRectF(opt.rect).adjusted(2.0, 1.5, -4.0, -1.5)
         rad = min(float(tok.radius_item), row_rect.height() / 2.0)
+        bloom_ctrl = getattr(tree, "_row_bloom_ctrl", None) if tree is not None else None
+        gliding_hover = bool(bloom_ctrl is not None and bloom_ctrl.has_gliding_hover())
 
         if is_highlighted:
             path = QPainterPath()
@@ -288,13 +303,12 @@ class _DiskNavTreeDelegate(QStyledItemDelegate):
                 painter.fillPath(path, QColor(tok.primary_container))
                 painter.setPen(QPen(QColor(tok.primary_border), 1.0))
                 painter.drawPath(path)
-        elif is_hovered and is_selectable:
+        elif is_hovered and is_selectable and not gliding_hover:
             hov_bg = QColor(255, 255, 255, 16) if tok.is_dark else QColor(15, 23, 42, 13)
             path = QPainterPath()
             path.addRoundedRect(row_rect, rad, rad)
             painter.fillPath(path, hov_bg)
 
-        bloom_ctrl = getattr(tree, "_row_bloom_ctrl", None) if tree is not None else None
         if bloom_ctrl is not None and is_selectable:
             bloom_ctrl.paint_row_ink_bloom(painter, row_rect, rad, index, tok)
 
@@ -363,7 +377,7 @@ class LazyDiskTreeWidget(_CleanNavTreeWidget):
         self.setUniformRowHeights(True)
         self.setAnimated(True)
         self.setItemDelegate(_DiskNavTreeDelegate(self))
-        attach_sidebar_row_bloom(self)
+        attach_sidebar_row_bloom(self, show_accent_bar=False)
         self.itemClicked.connect(self._on_item_clicked)
         self.itemDoubleClicked.connect(self._on_item_double_clicked)
         if self._allow_context_delete:
@@ -374,6 +388,13 @@ class LazyDiskTreeWidget(_CleanNavTreeWidget):
 
     def set_active_folder_path(self, path_str: str) -> None:
         self._active_path_norm = _norm_disk_path(path_str)
+        ctrl = getattr(self, "_row_bloom_ctrl", None)
+        if ctrl is not None and self._active_path_norm:
+            cur = self.currentItem()
+            if cur is not None:
+                p = str(cur.data(0, Qt.ItemDataRole.UserRole) or "")
+                if _norm_disk_path(p) == self._active_path_norm:
+                    ctrl.sync_active_index(self.indexFromItem(cur), animate=self.isVisible())
         self.viewport().update()
 
     def ensure_roots_loaded(self) -> None:
@@ -650,7 +671,7 @@ class NavigatorPanel(QWidget):
         self.tree.setIndentation(14)
         self.tree.setIconSize(QSize(20, 20))
         self.tree.setItemDelegate(_ModernNavTreeDelegate(self.tree))
-        attach_sidebar_row_bloom(self.tree)
+        attach_sidebar_row_bloom(self.tree, show_accent_bar=True)
         self.tree.itemClicked.connect(self._on_tree_item_clicked)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_tree_context_menu)

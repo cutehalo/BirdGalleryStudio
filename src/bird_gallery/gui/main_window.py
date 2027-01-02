@@ -1241,7 +1241,7 @@ class MainWindow(QMainWindow):
         self.grid_list.customContextMenuRequested.connect(self._on_grid_context_menu)
         self.grid_list.viewport().installEventFilter(self)
         self._grid_flip_overlay = GridFlipOverlay(self.grid_list)
-        self.selection_dock = SelectionFloatingDock(self.grid_list.viewport())
+        self.selection_dock = SelectionFloatingDock(self.grid_list)
         self.selection_dock.auto_species_requested.connect(self.open_auto_species_id_dialog)
         self.selection_dock.focus_detect_requested.connect(self.open_focus_detect_dialog)
         self.selection_dock.compare_requested.connect(lambda: self.open_compare_dialog(from_filmstrip=False))

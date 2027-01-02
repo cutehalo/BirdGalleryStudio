@@ -11,10 +11,12 @@ Performance-tuned, zero-dependency, 0%-idle-CPU UI motion primitives:
 Included effects:
   1. SpringSegmentedCapsuleFrame   — sprung sliding pill + mid-flight stretch + hover glow
   2. install_tactile_button_motion — diagonal porcelain sheen sweep + radial click ripple
-  3. SidebarRowBloomController     — self-contained row ink-wash bloom + leading icon micro-spring (zero cross-row overlay)
+  3. SidebarRowBloomController     — Arc/Linear fluid nav rail (gliding hover plate + velocity-stretching
+                                     left accent pill + row ink-wash bloom + leading icon micro-spring)
   4. DynamicFloatingToast          — spring rise-in, width morphing, lightweight status dot & shimmer bar
   5. GridFlipOverlay               — opaque pre-baked FLIP spatial reflow on grid delete & burst expand/collapse (~240ms)
   6. RippleGridDelegate            — dirty-rect diagonal staggered card ripple entrance for Field Guide & Regional map (<270ms)
+  7. SpringAccordionController     — critically-damped hydraulic height accordion + smooth rotating chevron
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from PySide6.QtCore import (
     QModelIndex,
     QObject,
     QPersistentModelIndex,
+    QPoint,
     QPointF,
     QRect,
     QRectF,
@@ -703,29 +706,133 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
 
 
 # ==============================================================================
-# Effect 5 (Redesigned): Self-Contained Sidebar Row Ink-Wash Bloom & Icon Pop
+# Effect 5 (Upgraded): Fluid Sidebar Nav Rail + Row Ink-Wash Bloom & Icon Pop
 # ==============================================================================
 
 class SidebarRowBloomController(QObject):
-    """Zero-overlay sidebar row motion: radial Song-celadon ink-wash bloom inside the clicked row
-    + crisp leading-icon micro-spring pop. Uses QPersistentModelIndex so scrolling/expanding never glitches."""
+    """Arc/Linear-style fluid sidebar rail + row ink-wash bloom & leading-icon micro-spring.
 
-    def __init__(self, tree: QWidget) -> None:
+    Paints directly in viewport underlay/overlay passes (zero child overlay widgets):
+    - Continuous spring-gliding hover plate behind row text/icons
+    - Velocity-stretching 3px left accent indicator gliding between active rows
+    - Radial Song-celadon ink-wash bloom + leading icon micro-spring pop on click
+    - Uses QPersistentModelIndex + scroll/expand snapping so tree layouts never drift
+    """
+
+    def __init__(self, tree: QWidget, *, show_accent_bar: bool = True) -> None:
         super().__init__(tree)
         self._tree = tree
+        self._show_accent_bar = bool(show_accent_bar)
         self._active_pidx = QPersistentModelIndex()
         self._bloom_t: float = 1.0
         self._click_rel_x: float = 28.0
         self._icon_scale = SpringValue(1.0, stiffness=250.0, damping=19.0)
+
+        # Continuous gliding hover plate springs
+        self._hover_y = SpringValue(0.0, stiffness=440.0, damping=33.0)
+        self._hover_h = SpringValue(28.0, stiffness=440.0, damping=33.0)
+        self._hover_alpha = SpringValue(0.0, stiffness=290.0, damping=26.0)
+        self._hover_pidx = QPersistentModelIndex()
+
+        # Velocity-stretching left accent indicator springs
+        self._accent_y = SpringValue(0.0, stiffness=380.0, damping=29.0)
+        self._accent_h = SpringValue(28.0, stiffness=380.0, damping=29.0)
+        self._accent_alpha = SpringValue(0.0, stiffness=310.0, damping=26.0)
+        self._accent_initialized = False
+
+        self._last_rail_dirty: QRect | None = None
         self._clock = QElapsedTimer()
         self._timer = _make_precise_timer(self, self._tick)
         self._last_click_row_key: tuple[int, int] | None = None
 
+        if hasattr(tree, "setMouseTracking"):
+            tree.setMouseTracking(True)
         vp = tree.viewport() if hasattr(tree, "viewport") else None
         if vp is not None:
+            vp.setMouseTracking(True)
             vp.installEventFilter(self)
         if hasattr(tree, "currentItemChanged"):
             tree.currentItemChanged.connect(self._on_current_item_changed)
+        if hasattr(tree, "verticalScrollBar"):
+            vsb = tree.verticalScrollBar()
+            if vsb is not None:
+                vsb.valueChanged.connect(self._on_tree_layout_shifted)
+        if hasattr(tree, "expanded"):
+            tree.expanded.connect(self._on_tree_layout_shifted)
+        if hasattr(tree, "collapsed"):
+            tree.collapsed.connect(self._on_tree_layout_shifted)
+
+    def _ensure_timer(self) -> None:
+        if not self._timer.isActive():
+            sync_timer_to_screen(self._timer, self._tree)
+            self._clock.start()
+            self._timer.start()
+
+    def has_gliding_hover(self) -> bool:
+        """Return True so delegates defer static hover fills to the continuous gliding plate."""
+        return True
+
+    def _resolve_active_index(self) -> QModelIndex:
+        if self._active_pidx.isValid():
+            idx = QModelIndex(self._active_pidx)
+            if idx.isValid() and (idx.flags() & Qt.ItemFlag.ItemIsSelectable):
+                return idx
+        if hasattr(self._tree, "currentIndex"):
+            cur = self._tree.currentIndex()
+            if cur.isValid() and (cur.flags() & Qt.ItemFlag.ItemIsSelectable):
+                return cur
+        return QModelIndex()
+
+    def _on_tree_layout_shifted(self, *_args) -> None:
+        """Snap rail coordinates immediately on scroll/expand/collapse so plates never drift."""
+        if self._show_accent_bar:
+            idx = self._resolve_active_index()
+            if idx.isValid():
+                r = self._tree.visualRect(idx)
+                vp = self._tree.viewport() if hasattr(self._tree, "viewport") else None
+                if not r.isEmpty() and vp is not None and r.intersects(vp.rect()):
+                    self._accent_y.snap(float(r.top()))
+                    self._accent_h.snap(float(max(22, r.height())))
+                    self._accent_alpha.snap(1.0)
+                    self._accent_initialized = True
+                else:
+                    self._accent_alpha.snap(0.0)
+        if self._hover_pidx.isValid():
+            hr = self._tree.visualRect(QModelIndex(self._hover_pidx))
+            if not hr.isEmpty():
+                self._hover_y.snap(float(hr.top()))
+                self._hover_h.snap(float(max(22, hr.height())))
+            else:
+                self._hover_alpha.snap(0.0)
+        vp = self._tree.viewport() if hasattr(self._tree, "viewport") else None
+        if vp is not None:
+            vp.update()
+
+    def sync_active_index(self, index: QModelIndex, *, animate: bool = True) -> None:
+        """Move the fluid left accent bar to *index* (used on programmatic or folder selection)."""
+        if not self._show_accent_bar:
+            return
+        if not index.isValid() or not (index.flags() & Qt.ItemFlag.ItemIsSelectable):
+            return
+        r = self._tree.visualRect(index)
+        if r.isEmpty():
+            return
+        self._active_pidx = QPersistentModelIndex(index)
+        target_y = float(r.top())
+        target_h = float(max(22, r.height()))
+        if not animate or not self._accent_initialized or abs(target_y - self._accent_y.value) > 420.0:
+            self._accent_y.snap(target_y)
+            self._accent_h.snap(target_h)
+            self._accent_alpha.snap(1.0)
+            self._accent_initialized = True
+            vp = self._tree.viewport() if hasattr(self._tree, "viewport") else None
+            if vp is not None:
+                vp.update()
+        else:
+            self._accent_y.set_target(target_y)
+            self._accent_h.set_target(target_h)
+            self._accent_alpha.set_target(1.0)
+            self._ensure_timer()
 
     def trigger_index(self, index: QModelIndex, click_x_in_vp: float | None = None) -> None:
         if not index.isValid():
@@ -744,17 +851,30 @@ class SidebarRowBloomController(QObject):
             self._click_rel_x = min(36.0, float(rect.width()) * 0.25)
         self._icon_scale.snap(1.0)
         self._icon_scale.velocity = 4.2
-        if not self._timer.isActive():
-            sync_timer_to_screen(self._timer, self._tree)
-            self._clock.start()
-            self._timer.start()
+
+        # Glide elastic accent bar smoothly to new row (snap on very first selection)
+        if self._show_accent_bar:
+            target_y = float(rect.top())
+            target_h = float(max(22, rect.height()))
+            if not self._accent_initialized or abs(target_y - self._accent_y.value) > 420.0:
+                self._accent_y.snap(target_y)
+                self._accent_h.snap(target_h)
+                self._accent_alpha.snap(1.0)
+                self._accent_initialized = True
+            else:
+                self._accent_y.set_target(target_y)
+                self._accent_h.set_target(target_h)
+                self._accent_alpha.set_target(1.0)
+
+        self._ensure_timer()
         vp = self._tree.viewport()
         if vp is not None:
+            dirty = rect.adjusted(-6, -8, 6, 8)
             if prev_pidx.isValid():
                 pr = self._tree.visualRect(QModelIndex(prev_pidx))
                 if not pr.isEmpty():
-                    vp.update(pr.adjusted(-4, -4, 4, 4))
-            vp.update(rect.adjusted(-4, -4, 4, 4))
+                    dirty = dirty.united(pr.adjusted(-6, -8, 6, 8))
+            vp.update(dirty)
 
     def _on_current_item_changed(self, current, _prev) -> None:
         if current is None or not hasattr(self._tree, "indexFromItem"):
@@ -768,15 +888,46 @@ class SidebarRowBloomController(QObject):
             return
         self.trigger_index(idx, click_x_in_vp=None)
 
+    def _update_hover_pos(self, pos: QPoint) -> None:
+        idx = self._tree.indexAt(pos)
+        if idx.isValid() and (idx.flags() & Qt.ItemFlag.ItemIsSelectable):
+            r = self._tree.visualRect(idx)
+            if not r.isEmpty():
+                self._hover_pidx = QPersistentModelIndex(idx)
+                ty = float(r.top())
+                th = float(max(22, r.height()))
+                if self._hover_alpha.value < 0.04:
+                    self._hover_y.snap(ty)
+                    self._hover_h.snap(th)
+                else:
+                    self._hover_y.set_target(ty)
+                    self._hover_h.set_target(th)
+                self._hover_alpha.set_target(1.0)
+                self._ensure_timer()
+                return
+        self._hover_pidx = QPersistentModelIndex()
+        if self._hover_alpha.target > 0.0 or self._hover_alpha.value > 0.02:
+            self._hover_alpha.set_target(0.0)
+            self._ensure_timer()
+
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         try:
             vp = self._tree.viewport() if self._tree is not None else None
         except RuntimeError:
             return False
-        if (
-            vp is not None
-            and watched is vp
-            and event.type() == QEvent.Type.MouseButtonPress
+        if vp is None or watched is not vp:
+            return False
+        ev_type = event.type()
+        if ev_type == QEvent.Type.MouseMove:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            self._update_hover_pos(pos)
+        elif ev_type == QEvent.Type.Leave:
+            self._hover_pidx = QPersistentModelIndex()
+            if self._hover_alpha.target > 0.0 or self._hover_alpha.value > 0.02:
+                self._hover_alpha.set_target(0.0)
+                self._ensure_timer()
+        elif (
+            ev_type == QEvent.Type.MouseButtonPress
             and hasattr(event, "button")
             and event.button() == Qt.MouseButton.LeftButton
         ):
@@ -787,21 +938,121 @@ class SidebarRowBloomController(QObject):
                 self.trigger_index(idx, click_x_in_vp=float(pos.x()))
         return False
 
+    def _current_rail_dirty_rect(self, vp_w: int) -> QRect:
+        dirty = QRect()
+        if self._hover_alpha.value > 0.01 or self._hover_alpha.target > 0.01:
+            hy = int(math.floor(self._hover_y.value)) - 4
+            hh = int(math.ceil(self._hover_h.value)) + 8
+            dirty = dirty.united(QRect(0, hy, vp_w, hh))
+        if self._show_accent_bar and self._accent_initialized and (self._accent_alpha.value > 0.01 or self._accent_alpha.target > 0.01):
+            stretch = int(math.ceil(min(16.0, abs(self._accent_y.velocity) * 0.018)))
+            ay = int(math.floor(self._accent_y.value)) - stretch - 6
+            ah = int(math.ceil(self._accent_h.value)) + stretch * 2 + 12
+            dirty = dirty.united(QRect(0, ay, max(24, vp_w), ah))
+        if self._active_pidx.isValid():
+            ar = self._tree.visualRect(QModelIndex(self._active_pidx))
+            if not ar.isEmpty():
+                dirty = dirty.united(ar.adjusted(-4, -4, 4, 4))
+        return dirty
+
     def _tick(self) -> None:
-        if not self._active_pidx.isValid():
+        vp = self._tree.viewport() if hasattr(self._tree, "viewport") else None
+        if vp is None:
             self._timer.stop()
             return
         dt = _consume_dt(self._clock)
-        active = self._icon_scale.step(dt)
-        if self._bloom_t < 1.0:
-            self._bloom_t = min(1.0, self._bloom_t + 2.4 * dt)
-            active = True
-        rect = self._tree.visualRect(QModelIndex(self._active_pidx))
-        vp = self._tree.viewport()
-        if vp is not None and not rect.isEmpty():
-            vp.update(rect.adjusted(-4, -4, 4, 4))
+        prev_dirty = self._last_rail_dirty
+
+        active = False
+        if self._active_pidx.isValid():
+            active |= self._icon_scale.step(dt)
+            if self._bloom_t < 1.0:
+                self._bloom_t = min(1.0, self._bloom_t + 2.4 * dt)
+                active = True
+
+        active |= self._hover_y.step(dt)
+        active |= self._hover_h.step(dt)
+        active |= self._hover_alpha.step(dt)
+        if self._show_accent_bar:
+            active |= self._accent_y.step(dt)
+            active |= self._accent_h.step(dt)
+            active |= self._accent_alpha.step(dt)
+
+        cur_dirty = self._current_rail_dirty_rect(max(1, vp.width()))
+        self._last_rail_dirty = cur_dirty if not cur_dirty.isEmpty() else None
+        paint_dirty = cur_dirty if prev_dirty is None else prev_dirty.united(cur_dirty)
+        clipped = paint_dirty.intersected(vp.rect())
+        if not clipped.isEmpty():
+            vp.update(clipped)
         if not active:
             self._timer.stop()
+
+    def paint_underlay(self, painter: QPainter, clip_rect: QRect) -> None:
+        """Paint the continuous spring-gliding hover plate BEHIND row text and icons."""
+        alpha = max(0.0, min(1.0, self._hover_alpha.value))
+        if alpha <= 0.015:
+            return
+        vp = self._tree.viewport() if hasattr(self._tree, "viewport") else None
+        if vp is None:
+            return
+        from bird_gallery.gui.theme import get_active_theme
+
+        tok = get_active_theme()
+        plate = QRectF(4.0, self._hover_y.value + 1.5, max(24.0, float(vp.width()) - 8.0), max(20.0, self._hover_h.value - 3.0))
+        if not plate.toAlignedRect().intersects(clip_rect):
+            return
+        rad = min(float(tok.radius_item), plate.height() / 2.0)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        path = QPainterPath()
+        path.addRoundedRect(plate, rad, rad)
+        hov_bg = QColor(255, 255, 255, int(round(16 * alpha))) if tok.is_dark else QColor(15, 23, 42, int(round(13 * alpha)))
+        painter.fillPath(path, hov_bg)
+        sheen = QColor(255, 255, 255, int(round((14 if tok.is_dark else 75) * alpha)))
+        painter.setPen(QPen(sheen, 0.8))
+        painter.drawLine(
+            QPointF(plate.left() + rad, plate.top() + 0.6),
+            QPointF(plate.right() - rad, plate.top() + 0.6),
+        )
+        painter.restore()
+
+    def paint_overlay(self, painter: QPainter, clip_rect: QRect) -> None:
+        """Paint the velocity-stretching 3px left accent indicator bar across active rows."""
+        if not self._show_accent_bar:
+            return
+        idx = self._resolve_active_index()
+        if not idx.isValid():
+            return
+        r = self._tree.visualRect(idx)
+        vp = self._tree.viewport() if hasattr(self._tree, "viewport") else None
+        if vp is None or r.isEmpty() or not r.intersects(vp.rect()):
+            return
+        if not self._accent_initialized:
+            self._accent_y.snap(float(r.top()))
+            self._accent_h.snap(float(max(22, r.height())))
+            self._accent_alpha.snap(1.0)
+            self._accent_initialized = True
+        alpha = max(0.0, min(1.0, self._accent_alpha.value))
+        if alpha <= 0.02:
+            return
+        from bird_gallery.gui.theme import get_active_theme
+
+        tok = get_active_theme()
+        stretch = min(14.0, abs(self._accent_y.velocity) * 0.016)
+        base_h = max(12.0, self._accent_h.value - 11.0)
+        bar_h = base_h + stretch
+        cy = self._accent_y.value + self._accent_h.value * 0.5
+        bar_rect = QRectF(3.5, cy - bar_h * 0.5, 3.0, bar_h)
+        if not bar_rect.toAlignedRect().adjusted(-2, -2, 2, 2).intersects(clip_rect):
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        col = QColor(tok.primary)
+        col.setAlpha(int(round(235 * alpha)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        painter.drawRoundedRect(bar_rect, 1.5, 1.5)
+        painter.restore()
 
     def paint_row_ink_bloom(self, painter: QPainter, row_rect: QRectF, radius: float, index: QModelIndex, tok) -> None:
         """Paint the gentle radial Song-celadon ink-wash bloom clipped strictly inside *row_rect*."""
@@ -833,12 +1084,13 @@ class SidebarRowBloomController(QObject):
         return max(0.85, min(1.30, self._icon_scale.value))
 
 
-def attach_sidebar_row_bloom(tree: QWidget) -> SidebarRowBloomController:
-    """Attach the self-contained row ink-wash bloom + icon pop controller to a QTreeWidget."""
+def attach_sidebar_row_bloom(tree: QWidget, *, show_accent_bar: bool = True) -> SidebarRowBloomController:
+    """Attach the fluid sidebar nav rail + row ink-wash bloom & icon pop controller to a QTreeWidget."""
     existing = getattr(tree, "_row_bloom_ctrl", None)
     if isinstance(existing, SidebarRowBloomController):
+        existing._show_accent_bar = bool(show_accent_bar)
         return existing
-    ctrl = SidebarRowBloomController(tree)
+    ctrl = SidebarRowBloomController(tree, show_accent_bar=show_accent_bar)
     setattr(tree, "_row_bloom_ctrl", ctrl)
     return ctrl
 
@@ -1341,3 +1593,168 @@ class RippleGridDelegate(QStyledItemDelegate):
         painter.translate(0.0, (1.0 - eased) * 7.0)
         self._paint_centered_card(painter, option, index)
         painter.restore()
+
+
+# ==============================================================================
+# Effect 7: Hydraulic Critically-Damped Spring Accordion Controller
+# ==============================================================================
+
+_CHEVRON_ROT_CACHE: dict[tuple[str, int, int], QIcon] = {}
+
+
+def _rotated_chevron_icon(color_hex: str, angle_deg: float, size: int = 13) -> QIcon:
+    """Return a cached smoothly rotated chevron icon (0deg=right, 90deg=down) with zero per-frame SVG parsing."""
+    q_angle = int(round(max(0.0, min(90.0, angle_deg)) / 5.0)) * 5
+    key = (color_hex, q_angle, int(size))
+    cached = _CHEVRON_ROT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from bird_gallery.gui.icons import get_svg_icon
+
+    if q_angle <= 2:
+        ic = get_svg_icon("chevron_right", color=color_hex, size=size)
+    elif q_angle >= 88:
+        ic = get_svg_icon("chevron_down", color=color_hex, size=size)
+    else:
+        base_ic = get_svg_icon("chevron_right", color=color_hex, size=size)
+        dpr = 2.0
+        px = int(round(size * dpr))
+        src = base_ic.pixmap(size, size)
+        out = QPixmap(px, px)
+        out.setDevicePixelRatio(dpr)
+        out.fill(Qt.GlobalColor.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        half = float(size) * 0.5
+        p.translate(half, half)
+        p.rotate(float(q_angle))
+        p.translate(-half, -half)
+        p.drawPixmap(QRectF(0.0, 0.0, float(size), float(size)), src, QRectF(src.rect()))
+        p.end()
+        ic = QIcon(out)
+    if len(_CHEVRON_ROT_CACHE) > 96:
+        _CHEVRON_ROT_CACHE.clear()
+    _CHEVRON_ROT_CACHE[key] = ic
+    return ic
+
+
+class SpringAccordionController(QObject):
+    """Critically-damped hydraulic height spring + smooth 0deg->90deg rotating chevron for collapsible cards."""
+
+    _UNBOUNDED_H = 16777215
+
+    def __init__(
+        self,
+        toggle_btn: QPushButton,
+        body: QWidget,
+        *,
+        expanded: bool = True,
+        icon_size: int = 13,
+    ) -> None:
+        super().__init__(toggle_btn)
+        self._btn = toggle_btn
+        self._body = body
+        self._icon_size = int(icon_size)
+        self._expanded = bool(expanded)
+        self._height_spring = SpringValue(0.0, stiffness=340.0, damping=34.0)
+        self._angle_spring = SpringValue(90.0 if self._expanded else 0.0, stiffness=360.0, damping=28.0)
+        self._last_q_angle = -1
+        self._clock = QElapsedTimer()
+        self._timer = _make_precise_timer(self, self._tick)
+
+        setattr(toggle_btn, "_spring_accordion", self)
+        self._body.setMaximumHeight(self._UNBOUNDED_H)
+        self._body.setVisible(self._expanded)
+        self.refresh_icon(force=True)
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def _measure_body_height(self) -> int:
+        prev_max = self._body.maximumHeight()
+        self._body.setMaximumHeight(self._UNBOUNDED_H)
+        lay = self._body.layout()
+        if lay is not None:
+            lay.activate()
+        h = max(self._body.sizeHint().height(), self._body.minimumSizeHint().height())
+        if h <= 0:
+            h = self._body.height()
+        self._body.setMaximumHeight(prev_max)
+        return max(0, int(h))
+
+    def refresh_icon(self, *, force: bool = False) -> None:
+        from bird_gallery.gui.theme import get_active_theme
+
+        q_angle = int(round(max(0.0, min(90.0, self._angle_spring.value)) / 5.0)) * 5
+        if not force and q_angle == self._last_q_angle:
+            return
+        self._last_q_angle = q_angle
+        col = get_active_theme().text_muted
+        self._btn.setIcon(_rotated_chevron_icon(col, float(q_angle), size=self._icon_size))
+
+    def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
+        target = bool(expanded)
+        self._expanded = target
+        target_angle = 90.0 if target else 0.0
+
+        if not animate:
+            self._timer.stop()
+            self._angle_spring.snap(target_angle)
+            self._body.setMaximumHeight(self._UNBOUNDED_H)
+            self._body.setVisible(target)
+            self.refresh_icon(force=True)
+            return
+
+        if target:
+            self._body.setVisible(True)
+            target_h = self._measure_body_height()
+            if target_h <= 2:
+                self._timer.stop()
+                self._angle_spring.snap(90.0)
+                self._body.setMaximumHeight(self._UNBOUNDED_H)
+                self.refresh_icon(force=True)
+                return
+            cur_h = 0.0 if self._body.maximumHeight() >= self._UNBOUNDED_H else float(self._body.maximumHeight())
+            self._height_spring.snap(cur_h)
+            self._height_spring.set_target(float(target_h))
+            self._body.setMaximumHeight(max(0, int(round(cur_h))))
+        else:
+            cur_h = float(self._body.height() or self._measure_body_height())
+            if cur_h <= 2.0:
+                self._timer.stop()
+                self._angle_spring.snap(0.0)
+                self._body.setVisible(False)
+                self._body.setMaximumHeight(self._UNBOUNDED_H)
+                self.refresh_icon(force=True)
+                return
+            self._height_spring.snap(cur_h)
+            self._height_spring.set_target(0.0)
+            self._body.setMaximumHeight(int(round(cur_h)))
+
+        self._angle_spring.set_target(target_angle)
+        if not self._timer.isActive():
+            sync_timer_to_screen(self._timer, self._btn)
+            self._clock.start()
+            self._timer.start()
+
+    def toggle(self, *, animate: bool = True) -> bool:
+        self.set_expanded(not self._expanded, animate=animate)
+        return self._expanded
+
+    def _tick(self) -> None:
+        dt = _consume_dt(self._clock)
+        h_active = self._height_spring.step(dt)
+        a_active = self._angle_spring.step(dt)
+
+        h_val = max(0, int(round(self._height_spring.value)))
+        self._body.setMaximumHeight(h_val)
+        self.refresh_icon(force=False)
+
+        if not h_active and not a_active:
+            self._timer.stop()
+            self._body.setMaximumHeight(self._UNBOUNDED_H)
+            self._body.setVisible(self._expanded)
+            self._angle_spring.snap(90.0 if self._expanded else 0.0)
+            self.refresh_icon(force=True)

@@ -365,3 +365,153 @@ def test_disk_preview_header_title_survives_guide_grid_roundtrip(tmp_path: Path)
     finally:
         win.close()
         app.processEvents()
+
+
+def test_rounded_table_corners_clip_header_selection_and_scrollbar(tmp_path: Path) -> None:
+    """All 4 outer corners of rounded QTableWidget must match enclosing card/dialog bg with zero square leaks."""
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QDialog, QFrame, QTableWidget, QTableWidgetItem, QVBoxLayout
+
+    from bird_gallery.gui.table_utils import configure_modern_table
+    from bird_gallery.gui.theme import CLASSIC_STYLE_PROFILE, UIStyleProfile, apply_theme_to_app, get_active_theme
+
+    app = _ensure_qapp()
+    try:
+        apply_theme_to_app(
+            app,
+            skin="nordic",
+            mode="light",
+            style_profile=UIStyleProfile(preset_id="softo", radius_card=16),
+        )
+        tok = get_active_theme()
+
+        for kind, expected_hex in (("dialog", tok.chrome_bg), ("card", tok.card_bg)):
+            dlg = QDialog()
+            dlg.resize(480, 240)
+            lay = QVBoxLayout(dlg)
+            if kind == "card":
+                host = QFrame()
+                host.setObjectName("InspectorCard")
+                hlay = QVBoxLayout(host)
+                lay.addWidget(host)
+            else:
+                hlay = lay
+
+            tbl = QTableWidget(12, 3)
+            tbl.setHorizontalHeaderLabels(["日期", "地点", "鸟种"])
+            configure_modern_table(tbl, column_types=("date", "text", "text"))
+            for r in range(12):
+                for c in range(3):
+                    tbl.setItem(r, c, QTableWidgetItem(f"R{r}C{c}"))
+            hlay.addWidget(tbl)
+            dlg.show()
+            tbl.scrollToBottom()
+            tbl.selectRow(11)
+            app.processEvents()
+
+            img = tbl.grab().toImage()
+            w, h = img.width(), img.height()
+            exp = QColor(expected_hex)
+            for cx, cy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+                col = img.pixelColor(cx, cy)
+                diff = abs(col.red() - exp.red()) + abs(col.green() - exp.green()) + abs(col.blue() - exp.blue())
+                assert diff <= 3, f"{kind} corner ({cx},{cy}) leaked: got {col.name()} vs {exp.name()}"
+            dlg.close()
+            app.processEvents()
+    finally:
+        apply_theme_to_app(app, skin="studio", mode="dark", style_profile=CLASSIC_STYLE_PROFILE)
+
+
+def test_inspector_overlay_scrollbar_and_global_combo_wheel_guard(tmp_path: Path) -> None:
+    """Right inspector uses zero-width auto-hide overlay scrollbar, and ALL closed QComboBox ignore wheel."""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QScrollArea, QVBoxLayout, QWidget
+
+    from bird_gallery.gui.main_window import MainWindow
+    from bird_gallery.gui.theme import apply_theme_to_app
+
+    app = _ensure_qapp()
+    apply_theme_to_app(app, skin="nordic", mode="light")
+
+    # 1. Global QComboBox wheel guard (both non-editable & editable inside a scrollable area)
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.resize(320, 160)
+    content = QWidget()
+    vlay = QVBoxLayout(content)
+    cmb_plain = QComboBox()
+    cmb_plain.addItems(["选项A", "选项B", "选项C"])
+    cmb_edit = QComboBox()
+    cmb_edit.setEditable(True)
+    cmb_edit.addItems(["北京", "上海", "广东"])
+    vlay.addWidget(cmb_plain)
+    vlay.addWidget(cmb_edit)
+    for i in range(18):
+        vlay.addWidget(QLabel(f"占位行 {i}"))
+    area.setWidget(content)
+    area.show()
+    app.processEvents()
+
+    assert area.verticalScrollBar().maximum() > 0
+    assert area.verticalScrollBar().value() == 0
+
+    def _wheel(target: QWidget, dy: int = -120) -> None:
+        pos = QPointF(target.width() * 0.5, target.height() * 0.5)
+        gpos = QPointF(target.mapToGlobal(pos.toPoint()))
+        ev = QWheelEvent(
+            pos,
+            gpos,
+            QPoint(0, 0),
+            QPoint(0, dy),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(target, ev)
+
+    # Wheel over non-editable QComboBox: selection must NOT change, parent QScrollArea MUST scroll
+    _wheel(cmb_plain, -120)
+    app.processEvents()
+    assert cmb_plain.currentIndex() == 0
+    assert area.verticalScrollBar().value() > 0
+
+    # Wheel over editable QComboBox (hitting inner lineEdit): selection must NOT change, parent scrolls further
+    prev_scroll = area.verticalScrollBar().value()
+    _wheel(cmb_edit.lineEdit(), -120)
+    app.processEvents()
+    assert cmb_edit.currentIndex() == 0
+    assert area.verticalScrollBar().value() > prev_scroll
+    area.close()
+
+    # 2. InspectorPanel zero-width auto-hide floating overlay scrollbar + top-bar combo_sort guard
+    win = MainWindow(db_path=tmp_path / "overlay_sb.db", thumbnail_dir=tmp_path / "thumbs")
+    try:
+        win.resize(1280, 620)
+        win.show()
+        app.processEvents()
+
+        # Zero layout space reserved for native vertical scrollbar
+        assert win.inspector.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert win.inspector.viewport().width() == win.inspector.width()
+        ov = win.inspector._overlay_scrollbar
+        assert ov.isVisible() is False
+
+        # Scrolling reveals the floating overlay scrollbar
+        sb = win.inspector.verticalScrollBar()
+        assert sb.maximum() > 0
+        sb.setValue(min(80, sb.maximum()))
+        app.processEvents()
+        assert ov.isVisible() is True
+        ov._tick_fade()
+        ov.repaint()
+
+        # Standalone top-bar combo_sort must also ignore mouse wheel
+        orig_idx = win.combo_sort.currentIndex()
+        _wheel(win.combo_sort, -120)
+        app.processEvents()
+        assert win.combo_sort.currentIndex() == orig_idx
+    finally:
+        win.close()
+        app.processEvents()

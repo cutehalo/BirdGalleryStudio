@@ -9,9 +9,9 @@ Performance-engineered:
 
 from __future__ import annotations
 
-from PySide6.QtCore import QElapsedTimer, QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QAbstractScrollArea, QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from bird_gallery.gui.icons import get_svg_icon
 from bird_gallery.gui.motion import sync_timer_to_screen
@@ -267,9 +267,16 @@ class SelectionFloatingDock(QFrame):
         if not self._timer.isActive():
             self._timer.start()
 
-    def _sync_compact_layout(self) -> bool:
+    def _anchor_bounds(self) -> QRect:
         parent = self.parentWidget()
-        avail_w = parent.width() if parent is not None else 900
+        if parent is None:
+            return QRect(0, 0, 900, 600)
+        if isinstance(parent, QAbstractScrollArea) and parent.viewport() is not None:
+            return parent.viewport().geometry()
+        return parent.rect()
+
+    def _sync_compact_layout(self) -> bool:
+        avail_w = self._anchor_bounds().width()
         want_compact = avail_w < 540
         if want_compact != self._compact:
             self._compact = want_compact
@@ -289,8 +296,9 @@ class SelectionFloatingDock(QFrame):
         if hint.width() > 0 and hint.height() > 0 and (hint.width() != self.width() or hint.height() != self.height()):
             self.resize(hint)
             self._bg_cache_key = None
-        self._anchor_x = max(4, (parent.width() - self.width()) // 2)
-        self._anchor_base_y = max(4, parent.height() - self.height() - self.BOTTOM_MARGIN + self.SHADOW_PAD)
+        bounds = self._anchor_bounds()
+        self._anchor_x = bounds.left() + max(4, (bounds.width() - self.width()) // 2)
+        self._anchor_base_y = bounds.top() + max(4, bounds.height() - self.height() - self.BOTTOM_MARGIN + self.SHADOW_PAD)
         self._apply_current_glide_pos()
 
     def _apply_current_glide_pos(self) -> None:
