@@ -190,7 +190,9 @@ class ExposureBoostOverlay(QFrame):
         root.addWidget(self.slider_shadows)
 
         # ---- AI Bird ID Sync Toggle ----
-        self.chk_sync_ai = QCheckBox("AI 识鸟同步使用当前提亮画面")
+        from bird_gallery.gui.motion_preview_18 import LiquidToggleCheckBox
+
+        self.chk_sync_ai = LiquidToggleCheckBox("AI 识鸟同步使用当前提亮画面")
         self.chk_sync_ai.setObjectName("ExposureAiSyncCheck")
         self.chk_sync_ai.setChecked(True)
         self.chk_sync_ai.setCursor(Qt.CursorShape.PointingHandCursor)

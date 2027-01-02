@@ -165,6 +165,9 @@ class _ImageGraphicsView(QGraphicsView):
         self._crop_rect_item.setZValue(20.0)
         self._crop_rect_item.setVisible(False)
         self._scene.addItem(self._crop_rect_item)
+        from bird_gallery.gui.motion_preview_18 import CameraReticleCropController
+
+        self._crop_reticle_ctrl = CameraReticleCropController(self)
         self._refresh_crop_overlay_style()
 
         # Vector camera AF focus-point overlay (shadow outline + crisp emerald viewfinder bracket)
@@ -356,9 +359,12 @@ class _ImageGraphicsView(QGraphicsView):
         return self._pixmap_item.boundingRect()
 
     def _sync_crop_rect_overlay(self) -> None:
+        from bird_gallery.gui.motion_preview_18 import is_effect_enabled
+
         bounds = self._image_scene_rect()
         if self._crop_box_norm is None or bounds.width() <= 0 or bounds.height() <= 0:
             self._crop_rect_item.setVisible(False)
+            self._crop_reticle_ctrl.sync_visibility()
             return
         nx1, ny1, nx2, ny2 = self._crop_box_norm
         rx1 = bounds.left() + min(nx1, nx2) * bounds.width()
@@ -366,7 +372,8 @@ class _ImageGraphicsView(QGraphicsView):
         rx2 = bounds.left() + max(nx1, nx2) * bounds.width()
         ry2 = bounds.top() + max(ny1, ny2) * bounds.height()
         self._crop_rect_item.setRect(QRectF(rx1, ry1, max(1.0, rx2 - rx1), max(1.0, ry2 - ry1)))
-        self._crop_rect_item.setVisible(True)
+        self._crop_rect_item.setVisible(not is_effect_enabled("14_ai_crop_reticle"))
+        self._crop_reticle_ctrl.sync_visibility()
 
     def set_show_focus_points(self, enabled: bool) -> None:
         self._show_focus_points = bool(enabled)
@@ -670,6 +677,8 @@ class _ImageGraphicsView(QGraphicsView):
     def set_crop_box_norm(self, box: tuple[float, float, float, float] | None) -> None:
         self._crop_box_norm = box
         self._sync_crop_rect_overlay()
+        if box is not None:
+            self._crop_reticle_ctrl.trigger_lock_pulse()
         self.crop_region_changed.emit(self._crop_box_norm)
 
     def clear_crop_region(self) -> None:
@@ -678,6 +687,7 @@ class _ImageGraphicsView(QGraphicsView):
         self._crop_origin_norm = None
         self._crop_box_norm = None
         self._crop_rect_item.setVisible(False)
+        self._crop_reticle_ctrl.sync_visibility()
         if had_box:
             self.crop_region_changed.emit(None)
 
@@ -883,11 +893,13 @@ class _ImageGraphicsView(QGraphicsView):
             box = self._crop_box_norm
             if box is not None and (box[2] - box[0]) >= 0.015 and (box[3] - box[1]) >= 0.015:
                 self._sync_crop_rect_overlay()
+                self._crop_reticle_ctrl.trigger_lock_pulse()
                 self.crop_region_changed.emit(box)
                 self.crop_region_finished.emit(box)
             else:
                 self._crop_box_norm = None
                 self._crop_rect_item.setVisible(False)
+                self._crop_reticle_ctrl.sync_visibility()
                 self.crop_region_changed.emit(None)
             event.accept()
             return

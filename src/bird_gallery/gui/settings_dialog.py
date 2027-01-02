@@ -70,19 +70,10 @@ from bird_gallery.updater import APP_VERSION, UpdateCheckResult
 
 
 def _make_toggle_button(initial: bool) -> QPushButton:
-    """Create a high-contrast pill toggle button that explicitly displays ✓ 已开启 / 已关闭."""
-    btn = QPushButton()
-    btn.setObjectName("SettingToggleBtn")
-    btn.setCheckable(True)
-    btn.setChecked(bool(initial))
-    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    """Create a tactile liquid spring pill toggle button preserving ✓ 已开启 / 已关闭 text API."""
+    from bird_gallery.gui.motion_preview_18 import LiquidToggleButton
 
-    def _sync_text(checked: bool) -> None:
-        btn.setText("✓ 已开启" if checked else "已关闭")
-
-    _sync_text(bool(initial))
-    btn.toggled.connect(_sync_text)
-    return btn
+    return LiquidToggleButton(initial=bool(initial))
 
 
 class _BirdTraceDownloadWorker(QThread):

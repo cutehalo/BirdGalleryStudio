@@ -785,10 +785,12 @@ class FieldGuideView(QWidget):
         sp_tree = self.catalog.get_photographed_species_tree()
         ord_total = len(sp_tree) if sp_tree else len(lit_orders)
         fam_total = sum(len(fams) for _, _, fams in sp_tree) if sp_tree else len(lit_families)
-        self.lbl_kpi_lit.setText(f"{overview.lit_count} / {overview.total_checklist_count}")
+        from bird_gallery.gui.motion_preview_18 import set_odometer_label_text
+
+        set_odometer_label_text(self.lbl_kpi_lit, f"{overview.lit_count} / {overview.total_checklist_count}")
         self.lbl_kpi_orders.setText(f"{ord_total} 目 · {fam_total} 科")
-        self.lbl_kpi_pct.setText(f"{pct:.1f}%")
-        self.lbl_kpi_photos.setText(str(overview.total_bird_photos))
+        set_odometer_label_text(self.lbl_kpi_pct, f"{pct:.1f}%")
+        set_odometer_label_text(self.lbl_kpi_photos, str(overview.total_bird_photos))
         self.lbl_stats.setText(
             f"点亮进度：{overview.lit_count} / {overview.total_checklist_count} 种  ·  共收录 {overview.total_bird_photos} 张归类鸟片"
         )

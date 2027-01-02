@@ -510,4 +510,7 @@ def configure_modern_table(
     )
     table._sort_controller = ctrl  # type: ignore[attr-defined]
     install_rounded_table_frame(table)
+    from bird_gallery.gui.motion_preview_18 import install_fluid_table_row_tracker
+
+    install_fluid_table_row_tracker(table)
     return ctrl

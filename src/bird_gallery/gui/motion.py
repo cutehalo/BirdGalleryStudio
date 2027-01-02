@@ -543,6 +543,8 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         self._fading_out = False
         self._alpha_val = 0.0
         self._fade_snapshot: QPixmap | None = None
+        self._sonner_history: list[tuple[str, float]] = []  # [(text, remaining_s)]
+        self._sonner_ghosts: list[QWidget] = []
         self._clock = QElapsedTimer()
 
         self._motion_timer = _make_precise_timer(self, self._tick_motion)
@@ -550,6 +552,52 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._fade_out)
+
+    def _sync_sonner_ghosts(self) -> None:
+        from bird_gallery.gui.motion_preview_18 import is_effect_enabled
+        from bird_gallery.gui.theme import get_active_theme
+
+        parent = self.parentWidget()
+        if parent is None or not is_effect_enabled("38_sonner_toast_stack") or not self.isVisible() or self._fading_out:
+            for g in self._sonner_ghosts:
+                g.setVisible(False)
+            return
+        tok = get_active_theme()
+        while len(self._sonner_ghosts) < 2:
+            g = QLabel(parent)
+            g.setObjectName("SonnerGhostToast")
+            g.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            g.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            g.setVisible(False)
+            self._sonner_ghosts.append(g)
+
+        for idx, g in enumerate(self._sonner_ghosts):
+            if idx < len(self._sonner_history):
+                txt, rem = self._sonner_history[idx]
+                depth = idx + 1
+                sc = 1.0 - depth * 0.055
+                gw = max(120, int(round(self.width() * sc)))
+                gh = max(28, int(round(self.height() * 0.90)))
+                gx = self.x() + (self.width() - gw) // 2
+                gy = max(48, self.y() - depth * 11 - 2)
+                fade = min(1.0, rem * 1.4) * (0.86 if depth == 1 else 0.62)
+                alpha_bg = int(round((238 if tok.is_dark else 244) * fade))
+                alpha_fg = int(round(220 * fade))
+                bg_c = QColor(tok.popup_bg)
+                bd_c = QColor(tok.border_card)
+                fg_c = QColor(tok.text_secondary)
+                g.setText(txt)
+                g.setStyleSheet(
+                    f"QLabel#SonnerGhostToast {{ background-color: rgba({bg_c.red()},{bg_c.green()},{bg_c.blue()},{alpha_bg}); "
+                    f"color: rgba({fg_c.red()},{fg_c.green()},{fg_c.blue()},{alpha_fg}); "
+                    f"border: 1px solid rgba({bd_c.red()},{bd_c.green()},{bd_c.blue()},{int(round(160 * fade))}); "
+                    f"border-radius: 15px; padding: 2px 12px; font-size: 11px; }}"
+                )
+                g.setGeometry(gx, gy, gw, gh)
+                g.setVisible(True)
+                g.stackUnder(self if idx == 0 else self._sonner_ghosts[idx - 1])
+            else:
+                g.setVisible(False)
 
     def _set_children_visible(self, visible: bool) -> None:
         if self._dot.isVisible() != visible:
@@ -595,6 +643,10 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
 
     def _present(self, clean: str, *, auto_hide_ms: int | None) -> None:
         was_visible = self.isVisible() and not self._fading_out
+        prev_txt = self._label.text().strip()
+        if was_visible and prev_txt and prev_txt != clean and self._progress is None:
+            self._sonner_history.insert(0, (prev_txt, 2.2))
+            self._sonner_history = self._sonner_history[:2]
         self._fading_out = False
         self._hide_timer.stop()
         self._clear_fade_snapshot()
@@ -602,6 +654,7 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         self.adjustSize()
         target_w = float(max(132, self.sizeHint().width() + 8))
         if not was_visible:
+            self._sonner_history.clear()
             self._y_offset.snap(14.0)
             self._y_offset.set_target(0.0)
             self._morph_w.snap(target_w)
@@ -609,12 +662,14 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
             self.reposition()
             self._capture_fade_snapshot()
         else:
+            self._y_offset.snap(8.0)
             self._y_offset.set_target(0.0)
             self._morph_w.set_target(target_w)
             self._alpha_val = 1.0
             self.reposition()
         self.show()
         self.raise_()
+        self._sync_sonner_ghosts()
         if not self._motion_timer.isActive():
             sync_timer_to_screen(self._motion_timer, self)
             self._clock.start()
@@ -634,9 +689,12 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         y = max(60, int(round(parent.height() - h - 28 + self._y_offset.value)))
         if self.x() != x or self.y() != y:
             self.move(x, y)
+        self._sync_sonner_ghosts()
 
     def _fade_out(self) -> None:
         self._fading_out = True
+        self._sonner_history.clear()
+        self._sync_sonner_ghosts()
         self._capture_fade_snapshot()
         self._y_offset.set_target(10.0)
         if not self._motion_timer.isActive():
@@ -650,6 +708,17 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
         moved_w = self._morph_w.step(dt)
         dot_active = self._dot.advance(dt) if self._fade_snapshot is None else False
         still_fading = False
+        sonner_active = False
+
+        if self._sonner_history:
+            kept: list[tuple[str, float]] = []
+            for txt, rem in self._sonner_history:
+                nrem = rem - dt
+                if nrem > 0.0:
+                    kept.append((txt, nrem))
+            self._sonner_history = kept
+            self._sync_sonner_ghosts()
+            sonner_active = bool(kept)
 
         if self._fading_out:
             self._alpha_val = max(0.0, self._alpha_val - 3.6 * dt)
@@ -674,8 +743,8 @@ class DynamicFloatingToast(LiquidGlassBackdropFrame):
             if moved_y or moved_w:
                 self.reposition()
 
-        # Stop timer completely once resting (unless progress dot is actively pulsing)
-        if not (moved_y or moved_w or still_fading or dot_active):
+        # Stop timer completely once resting (unless progress dot or stacked toasts are active)
+        if not (moved_y or moved_w or still_fading or dot_active or sonner_active):
             self._motion_timer.stop()
 
     def paintEvent(self, event) -> None:  # noqa: N802

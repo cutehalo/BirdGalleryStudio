@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from bird_gallery.gui.icons import render_svg_pixmap
+from bird_gallery.gui.motion import SpringValue, _consume_dt, _make_precise_timer, sync_timer_to_screen
 from bird_gallery.gui.stickers import StickerIconProvider
 from bird_gallery.gui.theme import get_active_theme
 from bird_gallery.models import PhotoRecord
@@ -318,6 +319,13 @@ class GridSpeciesScrubberOverlay(QWidget):
         self._auto_hide_timer.setInterval(2200)
         self._auto_hide_timer.timeout.connect(self._on_auto_hide_timeout)
 
+        # #46 Damped spring vertical following for the circular species medallion
+        self._badge_x = 0
+        self._badge_y_spring = SpringValue(0.0, stiffness=310.0, damping=27.0)
+        self._badge_y_initialized = False
+        self._badge_clock = QElapsedTimer()
+        self._badge_timer = _make_precise_timer(self, self._tick_badge_spring)
+
         self.setVisible(False)
 
     def set_providers(
@@ -470,7 +478,19 @@ class GridSpeciesScrubberOverlay(QWidget):
         if not self._badge_pinned_by_hover and not self._dragging and self.floating_badge.isVisible():
             self._auto_hide_timer.start(900)
 
+    def _tick_badge_spring(self) -> None:
+        if not self.floating_badge.isVisible():
+            self._badge_timer.stop()
+            return
+        dt = _consume_dt(self._badge_clock)
+        active = self._badge_y_spring.step(dt)
+        self.floating_badge.move(self._badge_x, int(round(self._badge_y_spring.value)))
+        if not active:
+            self._badge_timer.stop()
+
     def _reposition_floating_badge(self, explicit_center_y: float | None = None) -> None:
+        from bird_gallery.gui.motion_preview_18 import is_effect_enabled
+
         parent = self.parentWidget()
         if parent is None or not self.floating_badge.current_run():
             return
@@ -484,11 +504,24 @@ class GridSpeciesScrubberOverlay(QWidget):
             usable = max(1.0, float(vp.height() - bh - 24))
             cy = 12.0 + bh * 0.5 + self._last_scroll_frac * usable
         y = int(round(max(10.0, min(float(vp.height() - bh - 10), cy - bh * 0.5))))
-        self.floating_badge.move(x, y)
+        self._badge_x = x
+        if is_effect_enabled("46_spring_species_scrubber") and self.floating_badge.isVisible() and self._badge_y_initialized:
+            self._badge_y_spring.set_target(float(y))
+            if not self._badge_timer.isActive():
+                sync_timer_to_screen(self._badge_timer, self)
+                self._badge_clock.start()
+                self._badge_timer.start()
+        else:
+            self._badge_timer.stop()
+            self._badge_y_spring.snap(float(y))
+            self._badge_y_initialized = True
+            self.floating_badge.move(x, y)
 
     def _on_auto_hide_timeout(self) -> None:
         if self._badge_pinned_by_hover or self._dragging or self.floating_badge._hovered:
             return
+        self._badge_timer.stop()
+        self._badge_y_initialized = False
         self.floating_badge.setVisible(False)
 
     def _node_index_at_y(self, y: float) -> int:

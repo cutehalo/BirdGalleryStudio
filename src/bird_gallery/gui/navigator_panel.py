@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from bird_gallery.catalog import CatalogService
 from bird_gallery.gui.icons import get_svg_icon
 from bird_gallery.gui.motion import attach_sidebar_row_bloom, install_tactile_button_motion
+from bird_gallery.gui.motion_preview_18 import attach_smooth_tree_branch, trigger_gentle_shake
 from bird_gallery.gui.stickers import StickerIconProvider
 from bird_gallery.gui.theme import get_active_theme, get_active_ui_style
 from bird_gallery.models import FilterQuery
@@ -254,10 +255,11 @@ class _CleanNavTreeWidget(QTreeWidget):
         painter.setPen(pen)
         cx = float(rect.right()) - 7.5
         cy = float(rect.center().y()) + 0.5
-        if self.isExpanded(index):
-            painter.drawPolyline([QPointF(cx - 3.5, cy - 1.5), QPointF(cx, cy + 2.0), QPointF(cx + 3.5, cy - 1.5)])
-        else:
-            painter.drawPolyline([QPointF(cx - 1.5, cy - 3.5), QPointF(cx + 2.0, cy), QPointF(cx - 1.5, cy + 3.5)])
+        bctrl = getattr(self, "_smooth_branch_ctrl", None)
+        deg = bctrl.chevron_angle_for(index, self.isExpanded(index)) if bctrl is not None else (90.0 if self.isExpanded(index) else 0.0)
+        painter.translate(cx, cy)
+        painter.rotate(deg)
+        painter.drawPolyline([QPointF(-1.7, -3.4), QPointF(1.9, 0.0), QPointF(-1.7, 3.4)])
         painter.restore()
 
 
@@ -378,6 +380,7 @@ class LazyDiskTreeWidget(_CleanNavTreeWidget):
         self.setAnimated(True)
         self.setItemDelegate(_DiskNavTreeDelegate(self))
         attach_sidebar_row_bloom(self, show_accent_bar=False)
+        attach_smooth_tree_branch(self)
         self.itemClicked.connect(self._on_item_clicked)
         self.itemDoubleClicked.connect(self._on_item_double_clicked)
         if self._allow_context_delete:
@@ -425,10 +428,11 @@ class LazyDiskTreeWidget(_CleanNavTreeWidget):
         painter.setPen(pen)
         cx = float(rect.right()) - 7.5
         cy = float(rect.center().y()) + 0.5
-        if self.isExpanded(index):
-            painter.drawPolyline([QPointF(cx - 3.5, cy - 1.5), QPointF(cx, cy + 2.0), QPointF(cx + 3.5, cy - 1.5)])
-        else:
-            painter.drawPolyline([QPointF(cx - 1.5, cy - 3.5), QPointF(cx + 2.0, cy), QPointF(cx - 1.5, cy + 3.5)])
+        bctrl = getattr(self, "_smooth_branch_ctrl", None)
+        deg = bctrl.chevron_angle_for(index, self.isExpanded(index)) if bctrl is not None else (90.0 if self.isExpanded(index) else 0.0)
+        painter.translate(cx, cy)
+        painter.rotate(deg)
+        painter.drawPolyline([QPointF(-1.7, -3.4), QPointF(1.9, 0.0), QPointF(-1.7, 3.4)])
         painter.restore()
 
     def load_subdirectories_for_item(self, item: QTreeWidgetItem) -> int:
@@ -672,6 +676,7 @@ class NavigatorPanel(QWidget):
         self.tree.setIconSize(QSize(20, 20))
         self.tree.setItemDelegate(_ModernNavTreeDelegate(self.tree))
         attach_sidebar_row_bloom(self.tree, show_accent_bar=True)
+        attach_smooth_tree_branch(self.tree)
         self.tree.itemClicked.connect(self._on_tree_item_clicked)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_tree_context_menu)
@@ -720,6 +725,8 @@ class NavigatorPanel(QWidget):
         p = self.edit_quick_path.text().strip().strip('"')
         if p and os.path.isdir(p):
             self._on_disk_folder_clicked(p)
+        else:
+            trigger_gentle_shake(self.edit_quick_path)
 
     def refresh(self) -> None:
         """Rebuild all catalog navigation sections with up-to-date counts."""

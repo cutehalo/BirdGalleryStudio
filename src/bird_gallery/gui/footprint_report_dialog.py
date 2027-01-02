@@ -410,6 +410,12 @@ class FootprintReportDialog(QDialog):
 
         top_row.addStretch(1)
 
+        from bird_gallery.gui.motion_preview_18 import RadialCompletionRingWidget
+
+        self.footprint_completion_ring = RadialCompletionRingWidget(diameter=44, parent=self)
+        self.footprint_completion_ring.setToolTip("全国 34 省观鸟足迹点亮进度")
+        top_row.addWidget(self.footprint_completion_ring)
+
         self.lbl_kpi_summary = QLabel("")
         self.lbl_kpi_summary.setObjectName("AccentSecondaryLabel")
         top_row.addWidget(self.lbl_kpi_summary)
@@ -691,10 +697,14 @@ class FootprintReportDialog(QDialog):
 
     def _refresh_views(self) -> None:
         r = self._report
+        from bird_gallery.gui.motion_preview_18 import set_odometer_label_text
+
         lifer_lbl = f"年度加新 {r.new_lifers} 种" if r.year else f"生涯 {r.total_species} 种"
-        self.lbl_kpi_summary.setText(
-            f"已点亮 {r.provinces_count}/34 省 · {r.cities_count} 地市 · {r.spots_count} 鸟点 · {lifer_lbl} · {r.total_photos} 张鸟片"
+        set_odometer_label_text(
+            self.lbl_kpi_summary,
+            f"已点亮 {r.provinces_count}/34 省 · {r.cities_count} 地市 · {r.spots_count} 鸟点 · {lifer_lbl} · {r.total_photos} 张鸟片",
         )
+        self.footprint_completion_ring.set_progress(r.provinces_count / 34.0)
 
         # Update Footprint Map & Province List
         self.map_widget.set_data(r.provinces, r.spots)

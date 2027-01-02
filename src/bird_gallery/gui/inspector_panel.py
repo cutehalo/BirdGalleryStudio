@@ -769,6 +769,9 @@ class InspectorPanel(QScrollArea):
         self.btn_ai_identify.setToolTip("使用本地 BirdTrace-FastViT-MA36 模型离线识别当前照片（或框选区域）")
         self.btn_ai_identify.clicked.connect(self.trigger_ai_identify)
         install_tactile_button_motion(self.btn_ai_identify, primary=True)
+        from bird_gallery.gui.motion_preview_18 import attach_morphing_button_state
+
+        self._ai_btn_morph = attach_morphing_button_state(self.btn_ai_identify)
         ai_btn_row.addWidget(self.btn_ai_identify, 3)
 
         self.btn_ai_crop = QPushButton("框选区域")
@@ -1614,6 +1617,8 @@ class InspectorPanel(QScrollArea):
         self._ai_request_id += 1
         req_id = self._ai_request_id
         self.btn_ai_identify.setEnabled(False)
+        if hasattr(self, "_ai_btn_morph"):
+            self._ai_btn_morph.set_loading("识别中…")
         mode_lbl = "框选区域" if self._ai_crop_box_norm is not None else "整图"
         region_code = self.current_ai_region()
         active_boost = (
@@ -1661,6 +1666,8 @@ class InspectorPanel(QScrollArea):
         if req_id != self._ai_request_id:
             return
         self.btn_ai_identify.setEnabled(True)
+        if hasattr(self, "_ai_btn_morph"):
+            self._ai_btn_morph.set_success("✓ 识别完成")
         cur_path = self._selected_photos[0].file_path if self._selected_photos else ""
         if cur_path != photo_path:
             return
@@ -1676,6 +1683,8 @@ class InspectorPanel(QScrollArea):
         if req_id != self._ai_request_id:
             return
         self.btn_ai_identify.setEnabled(True)
+        if hasattr(self, "_ai_btn_morph"):
+            self._ai_btn_morph.reset()
         self.lbl_ai_status.setText(f"识别失败：{err}")
 
     def _active_date_record_keys(self) -> tuple[set[str], set[str]]:
@@ -2114,6 +2123,9 @@ class InspectorPanel(QScrollArea):
     def _apply_species(self, *, explicit_from_report: bool = False) -> None:
         text = self.edit_species.text().strip()
         if not text:
+            from bird_gallery.gui.motion_preview_18 import trigger_gentle_shake
+
+            trigger_gentle_shake(self.edit_species)
             self._show_feedback("请输入鸟种名称后再点击归入")
             return
         ids = self._ensure_selected_ids()

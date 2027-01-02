@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractScrollArea, QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from bird_gallery.gui.icons import get_svg_icon
-from bird_gallery.gui.motion import sync_timer_to_screen
+from bird_gallery.gui.motion import SpringValue, _consume_dt, sync_timer_to_screen
 from bird_gallery.gui.theme import get_active_theme
 
 
@@ -48,6 +48,8 @@ class SelectionFloatingDock(QFrame):
         self._anim_progress = 0.0  # 0.0 = hidden, 1.0 = fully visible
         self._anim_start = 0.0
         self._anim_end = 0.0
+        self._spring_prog = SpringValue(0.0, stiffness=330.0, damping=24.0)
+        self._pair_pulse = 0.0
         self._first_tick_pending = False
         self._bg_cache_key: tuple | None = None
         self._bg_cache_pm: QPixmap | None = None
@@ -234,6 +236,12 @@ class SelectionFloatingDock(QFrame):
             if st is not None:
                 st.unpolish(self.btn_compare)
                 st.polish(self.btn_compare)
+            if is_pair and self.isVisible():
+                self._pair_pulse = 1.0
+                if not self._timer.isActive():
+                    sync_timer_to_screen(self._timer, self)
+                    self._clock.start()
+                    self._timer.start()
 
         if should_show:
             if self._target_visible and self.isVisible():
@@ -260,6 +268,8 @@ class SelectionFloatingDock(QFrame):
     def _start_glide(self, *, target: float) -> None:
         self._anim_start = self._anim_progress
         self._anim_end = target
+        self._spring_prog.snap(self._anim_progress)
+        self._spring_prog.set_target(target)
         self._first_tick_pending = True
         sync_timer_to_screen(self._timer, self)
         self._clock.start()
@@ -308,6 +318,26 @@ class SelectionFloatingDock(QFrame):
             self.move(self._anchor_x, new_y)
 
     def _tick_motion(self) -> None:
+        from bird_gallery.gui.motion_preview_18 import is_effect_enabled
+
+        if is_effect_enabled("40_spring_floating_dock"):
+            dt = _consume_dt(self._clock)
+            active = self._spring_prog.step(dt)
+            self._anim_progress = max(0.0, min(1.08, self._spring_prog.value))
+            if self._pair_pulse > 0.0:
+                self._pair_pulse = max(0.0, self._pair_pulse - dt * 2.8)
+                active = True
+            self._apply_current_glide_pos()
+            if not active:
+                self._timer.stop()
+                self._anim_progress = self._anim_end
+                self._apply_current_glide_pos()
+                if not self._target_visible and self._anim_progress <= 0.01:
+                    self.setVisible(False)
+                    return
+            self.update()
+            return
+
         elapsed_ms = self._clock.nsecsElapsed() * 1e-6
         if self._first_tick_pending:
             self._first_tick_pending = False

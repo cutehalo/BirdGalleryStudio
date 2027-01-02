@@ -2853,6 +2853,15 @@ def apply_theme_to_app(
             setattr(qapp, "_cursor_filter_ref", filt)
             setattr(qapp, "_cursor_filter_installed", True)
         install_global_combo_wheel_guard(qapp)
+        from bird_gallery.gui.motion_preview_18 import (
+            install_global_animated_checkmarks,
+            install_global_dialog_spring_pop,
+            install_global_fluid_progress,
+        )
+
+        install_global_dialog_spring_pop(qapp)
+        install_global_animated_checkmarks(qapp)
+        install_global_fluid_progress(qapp)
         # Sync Qt 6.5+ color scheme hint so native popups & tooltips never clash with app light/dark mode
         try:
             hints = qapp.styleHints()

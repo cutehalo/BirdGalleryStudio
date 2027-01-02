@@ -116,6 +116,12 @@ from bird_gallery.gui.motion import (
     SpringSegmentedCapsuleFrame,
     install_tactile_button_motion,
 )
+from bird_gallery.gui.motion_preview_18 import (
+    ElasticMarqueeGridController,
+    SmartMorphingTooltipController,
+    attach_morphing_button_state,
+    set_odometer_label_text,
+)
 from bird_gallery.gui.location_dialog import LocationManagerDialog
 from bird_gallery.gui.navigator_panel import FastFolderPickerDialog, NavigatorPanel
 from bird_gallery.gui.preview_canvas import LoupePreviewWidget
@@ -1240,6 +1246,10 @@ class MainWindow(QMainWindow):
         self.grid_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid_list.customContextMenuRequested.connect(self._on_grid_context_menu)
         self.grid_list.viewport().installEventFilter(self)
+        self._elastic_marquee_ctrl = ElasticMarqueeGridController(
+            self.grid_list,
+            is_burst_row=self._is_grid_row_burst_stacked,
+        )
         self._grid_flip_overlay = GridFlipOverlay(self.grid_list)
         self.selection_dock = SelectionFloatingDock(self.grid_list)
         self.selection_dock.auto_species_requested.connect(self.open_auto_species_id_dialog)
@@ -1416,6 +1426,23 @@ class MainWindow(QMainWindow):
         sc_paste_meta = QShortcut(QKeySequence("Ctrl+Shift+V"), self)
         sc_paste_meta.setContext(Qt.ShortcutContext.WindowShortcut)
         sc_paste_meta.activated.connect(self._shortcut_paste_metadata)
+
+        # #33 Async morphing state capsule on Import button + #43 Smart morphing toolbar tooltips
+        self._import_btn_morph = attach_morphing_button_state(self.btn_import)
+        self._smart_tooltip_ctrl = SmartMorphingTooltipController(self)
+        self._smart_tooltip_ctrl.register_buttons(
+            self.btn_import,
+            self.btn_undo,
+            self.btn_mode_grid,
+            self.btn_mode_loupe,
+            self.btn_mode_guide,
+            self.btn_command_palette,
+            self.btn_zen_mode,
+            self.btn_theme_switch,
+            self.btn_settings,
+            self.btn_focus_detect,
+            self.btn_auto_species_id,
+        )
 
     def _refresh_undo_button_ui(self) -> None:
         cnt = self.undo_manager.count
@@ -4039,6 +4066,15 @@ class MainWindow(QMainWindow):
         if next_row != row:
             self.filmstrip.setCurrentRow(next_row)
 
+    def _is_grid_row_burst_stacked(self, row: int) -> bool:
+        if not (0 <= row < len(self._current_photos)):
+            return False
+        photo = self._current_photos[row]
+        st = self._stack_by_primary_path.get(photo.file_path)
+        if st is None and 0 <= row < len(self._current_stacks):
+            st = self._current_stacks[row]
+        return bool(st is not None and st.is_in_burst_group)
+
     def _evict_card_icon_cache_for_paths(self, paths: set[str]) -> None:
         """Remove cached rendered card icons ONLY for modified file paths instead of clearing the whole grid cache."""
         if not paths or not self._card_icon_cache:
@@ -4335,7 +4371,7 @@ class MainWindow(QMainWindow):
         elif total_count > len(filtered):
             self.lbl_view_count.setText(f"显示前 {len(filtered)} / 共 {total_count} 张")
         else:
-            self.lbl_view_count.setText(f"共 {len(filtered)} 张")
+            set_odometer_label_text(self.lbl_view_count, f"共 {len(filtered)} 张")
         self._refresh_focus_filter_bar()
         self._populate_grid_items(
             preserve_selection=preserve_selection,
@@ -5128,6 +5164,8 @@ class MainWindow(QMainWindow):
         self.import_progress.setVisible(True)
         self.import_progress.setRange(0, 0)
         self.btn_import.setEnabled(False)
+        if hasattr(self, "_import_btn_morph"):
+            self._import_btn_morph.set_loading("导入中…")
 
         worker = ImportFolderWorker(
             self.db_path,
@@ -5152,6 +5190,8 @@ class MainWindow(QMainWindow):
         self.lbl_status.setVisible(False)
         self.statusBar().setVisible(False)
         self.btn_import.setEnabled(True)
+        if hasattr(self, "_import_btn_morph"):
+            self._import_btn_morph.set_success("✓ 导入完成")
         summary: ScanSummary = summary_obj  # type: ignore[assignment]
         self._disk_preview_mode = False
         self._base_query = FilterQuery()
@@ -5168,6 +5208,8 @@ class MainWindow(QMainWindow):
     def _on_import_failed(self, err: str) -> None:
         self.import_progress.setVisible(False)
         self.lbl_status.setVisible(False)
+        if hasattr(self, "_import_btn_morph"):
+            self._import_btn_morph.reset()
         self.statusBar().setVisible(False)
         self.btn_import.setEnabled(True)
         QMessageBox.critical(self, "导入失败", err)

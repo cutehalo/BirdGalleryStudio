@@ -663,6 +663,12 @@ class RegionalBirdStatsView(QWidget):
 
         top_l.addStretch(1)
 
+        from bird_gallery.gui.motion_preview_18 import RadialCompletionRingWidget
+
+        self.region_completion_ring = RadialCompletionRingWidget(diameter=44, parent=top_card)
+        self.region_completion_ring.setToolTip("当前地区鸟种名录点亮完成度")
+        top_l.addWidget(self.region_completion_ring)
+
         self.lbl_region_kpi = QLabel("已点亮 0 / 34 省 · 0 地市 · 0 种鸟")
         self.lbl_region_kpi.setObjectName("SecondaryBodyLabel")
         top_l.addWidget(self.lbl_region_kpi)
@@ -1098,6 +1104,10 @@ class RegionalBirdStatsView(QWidget):
         if summary.reference_species_count > 0:
             pct = (summary.species_count / summary.reference_species_count) * 100.0
             ref_str = f" / {summary.reference_species_count} 种名录 ({pct:.1f}%)"
+            self.region_completion_ring.set_progress(summary.species_count / float(summary.reference_species_count))
+        else:
+            ref_den = max(1, len(self._stats.provinces) if self._stats is not None else 34)
+            self.region_completion_ring.set_progress(min(1.0, summary.species_count / float(max(50, ref_den * 12))))
         parts = [f"共 {summary.species_count} 种{ref_str}"]
         if summary.checklist_count > 0:
             parts.append(f"{summary.checklist_count} 份清单")
